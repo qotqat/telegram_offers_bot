@@ -9,16 +9,18 @@ inbound application port, or public health endpoint is needed.
 
 ## 1. Launch gates: plain by default, affiliate opt-in
 
-Current destination/brand configuration (edit your private `.env` locally;
-`@deal_test` is singular, not the older `@deals_test` default):
+Production destination/brand configuration (edit your private `.env` locally).
+The live target channel has not been supplied; the private `.env` currently
+contains a test/demo target and must be updated before starting the broadcaster.
+Do not copy the placeholder below or launch to a staging channel:
 
 ```dotenv
 SOURCE_CHANNELS=@deals_me,@Sal7lyEgypt,@OffersEgyptofficial
-TARGET_CHANNELS=@deal_test
+TARGET_CHANNELS=@your_live_channel
 CHANNEL_MODE=all
 BRAND_NAME=Bosla Deals
-BRAND_USERNAME=@deal_test
-BRAND_URL=https://t.me/deal_test
+BRAND_USERNAME=@BoslaDeals
+BRAND_URL=https://t.me/BoslaDeals
 REQUIRE_AMAZON_LINK=1
 AMAZON_LINK_MODE=plain
 AMAZON_TAG_CONFIRMED=0
@@ -63,7 +65,10 @@ marked failed, rather than sent. This is not an automatic queue rewrite:
 previously stored `post_text` may still have an old tag/brand/title. Review and
 regenerate or quarantine affected offers before live broadcasting; changing
 configuration alone does not repair stored posts. **There is no DB schema change
-for this behavior; never reset the database to switch modes.**
+for this behavior; never reset the database to switch modes or before VPS
+migration. Back up the existing database, transfer/restore it with its required
+media, and review pending offers and delivery state before starting the
+broadcaster.
 
 `AMAZON_ENABLED=0` only disables the optional Creators API poller. **It does not
 disable Telegram copying, HTML title lookup or publishing.** Plain Telegram
@@ -73,7 +78,8 @@ regional credentials and own confirmed tag are ready; no approval is assumed.
 
 Bounded local checks verified listener login, newest-message reads for every
 source, periodic latest checks, and read-only Amazon product-title lookup. Earlier
-plain-link/photo posting to `@deal_test` also succeeded. The newest-message run
+plain-link/photo posting to the staging channel `@deal_test` also succeeded; this
+is not a production deployment check. The newest-message run
 published nothing because the latest source posts were non-Amazon posts or
 promotion pages without an individual product ASIN. A newly title-replaced live
 delivery is therefore still unverified. Owner DM/admin commands, explicit source
@@ -84,7 +90,7 @@ Account checklist:
 - Use a secondary Telegram user account for Telethon. Join all three source
   channels manually with that account. Set `TG_API_ID` and `TG_API_HASH` privately.
 - Create/use the bot from BotFather; set `BOT_TOKEN` privately. Make it an admin
-  in `@deal_test` with **Post messages** rights (and in any later target).
+  in every final `TARGET_CHANNELS` destination with **Post messages** rights.
 - `OWNER_ID` must be your **numeric Telegram user ID**. `@Mahmoud_Qotqat` is a
   username, not a numeric ID. Obtain the ID from `@userinfobot`; do not guess it.
 - Open the bot's DM from the owner account and send `/start`, so it can send
@@ -419,8 +425,8 @@ start local and VPS copies together.
    prefix/separators to `/data/media/...` (or a correct local relative path).
    Back up first, preserve `image_url`/other fields, and verify the files exist.
    This backup tool deliberately does not rewrite queue data or image paths.
-7. Apply UID/GID ownership/ACLs and verify target/owner values (`@deal_test`,
-   singular, is the current destination). Verify the restored link mode and
+7. Apply UID/GID ownership/ACLs and verify the actual production target/owner
+   values; do not retain a test/demo target. Verify the restored link mode and
    marketplace; plain mode needs no tag or confirmation. For affiliate/API use,
    re-verify your own tag/marketplace before honoring `AMAZON_TAG_CONFIRMED=1`;
    a saved flag is not evidence of ownership. Run DB initialization/migrations
@@ -457,7 +463,8 @@ The actual-product-title + plain-link live test is still pending.
   independent own-tag/marketplace verification. Review/regenerate queued affiliate
   URLs blocked in plain mode; do not reset the DB. Offline preview alone does
   not exercise the final-send check.
-- [ ] Inspect posts in `@deal_test`: Bosla Deals / `@deal_test` branding,
+- [ ] Inspect posts in every configured production target: Bosla Deals /
+  `@BoslaDeals` branding,
   **actual Amazon product title** and correct marketplace. Plain mode URLs must
   be tracking-free `/dp/ASIN` links (no tag/query/fragment); affiliate mode must
   use only your confirmed own tag. No source tracking/branding, appropriate

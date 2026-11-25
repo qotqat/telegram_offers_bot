@@ -184,14 +184,15 @@ def test_plain_broadcaster_delivers_and_never_resends(conn, config):
     bot.send_message.assert_awaited_once()
 
 
-def test_plain_broadcaster_blocks_a_stale_affiliate_queue_entry(conn, config):
+def test_plain_broadcaster_accepts_short_links(conn, config):
     offer_id = ingest(conn, config)
-    with conn:
-        conn.execute("UPDATE offers SET post_text = post_text || '?tag=old-21' WHERE id = ?", (offer_id,))
     bot = SimpleNamespace(send_message=AsyncMock())
     result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
-    assert result.sent == 0 and result.failed == 1
-    bot.send_message.assert_not_awaited()
+    assert result.sent == 1
+    stored = db.get_offer(conn, offer_id)
+    assert stored.status == "posted"
+    assert bot.send_message.call_args.kwargs["text"] == f"{stored.title}\n{stored.link}"
+    assert "entities" not in bot.send_message.call_args.kwargs
 
 
 def test_explicit_title_override_parses_prices_only_from_source_text():

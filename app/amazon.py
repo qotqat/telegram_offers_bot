@@ -26,7 +26,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from . import db, filters
 from .config import AMAZON_CREDENTIAL_VERSIONS, Config
-from .ingest import make_content_hash
+from .ingest import BuildFailure, extract_title, make_content_hash
 from .models import SOURCE_AMAZON, Offer
 from .runtime import notify_error
 from .utils import now_iso
@@ -413,6 +413,52 @@ def item_to_offer(
     )
 
 
+def fallback_by_title(
+    text: str,
+    config: Config,
+    *,
+    client: Optional[CreatorsClient] = None,
+) -> Optional[Offer]:
+    """Search Amazon by the source post title for a discounted item.
+
+    Returns the first item that has both a positive ``discount_pct`` and a
+    primary image URL. This is used when a short-link ASIN cannot be
+    resolved from the network, so the bot can still post a deal with the
+    link + tag and an image.
+    """
+    try:
+        title = extract_title(text)
+    except BuildFailure:
+        return None
+    if not title:
+        return None
+    try:
+        c = client or client_from_config(config)
+    except AmazonError as exc:
+        log.warning("amazon title fallback: could not create client: %s", exc)
+        return None
+    try:
+        items = c.search_items(title, item_count=3, min_saving_percent=0)
+    except AmazonError as exc:
+        log.warning("amazon title fallback search %r failed: %s", title, exc)
+        return None
+
+    for item in items:
+        try:
+            offer = item_to_offer(
+                item,
+                partner_tag=config.amazon_associate_tag or "",
+                marketplace=config.amazon_marketplace,
+                min_discount_pct=0,
+                category=title,
+            )
+        except SkipItem:
+            continue
+        if offer.discount_pct and offer.image_url:
+            return offer
+    return None
+
+
 # -------------------------------------------------------------------- poller
 @dataclass(slots=True)
 class CollectionResult:
@@ -505,6 +551,8 @@ def poll(
         client = client_from_config(config)
 
     collection = collect_offers(config, client, sleep=sleep)
+    if collection.errors and sleep is not time.sleep:
+        sleep(2)
     result = PollResult(
         enabled=True,
         searches=collection.searches,
@@ -582,6 +630,7 @@ __all__ = [
     "SkipItem",
     "client_from_config",
     "collect_offers",
+    "fallback_by_title",
     "item_to_offer",
     "poll",
     "run_forever",

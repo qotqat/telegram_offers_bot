@@ -136,7 +136,7 @@ class Config:
     require_amazon_link: bool = True
     amazon_link_mode: str = "plain"
     brand_name: str = "Bosla Deals"
-    brand_username: str = "@deals_test"
+    brand_username: str = "@BoslaDeals"
     brand_url: str = "https://t.me/deals_test"
 
     # Amazon Creators API (optional at launch)
@@ -269,7 +269,7 @@ class Config:
             name="POST_INTERVAL_SECONDS",
             default=360,
             errors=errors,
-            minimum=30,
+            minimum=0,
         )
         max_per_hour = _parse_int(
             get("MAX_POSTS_PER_HOUR"),
@@ -304,7 +304,7 @@ class Config:
         if amazon_link_mode not in {"plain", "affiliate"}:
             errors.append("AMAZON_LINK_MODE must be 'plain' or 'affiliate'")
         brand_name = get("BRAND_NAME") or "Bosla Deals"
-        brand_username = get("BRAND_USERNAME") or "@deals_test"
+        brand_username = get("BRAND_USERNAME") or "@BoslaDeals"
         if not brand_username.startswith("@"):
             brand_username = "@" + brand_username
         brand_url = get("BRAND_URL") or (

@@ -20,9 +20,10 @@ Amazon deals without a Telegram source.
 
 ## Current launch blockers
 
-The brand is **Bosla Deals**; the current destination is **`@deal_test`**
-(singular), `https://t.me/deal_test`. Set `TARGET_CHANNELS`, `BRAND_USERNAME` and
-`BRAND_URL` explicitly to that destination; do not rely on older plural defaults.
+The brand is **Bosla Deals** (`@BoslaDeals`, `https://t.me/BoslaDeals`). The
+production destination has not been supplied: the private `.env` still has a
+test/demo target, which must be replaced in `TARGET_CHANNELS` before starting
+the broadcaster. Never use a staging target as the production destination.
 The three sources are `@deals_me`, `@Sal7lyEgypt`, `@OffersEgyptofficial`.
 
 - `OWNER_ID` needs your **positive numeric user ID**, not `@Mahmoud_Qotqat`.
@@ -37,16 +38,18 @@ The three sources are `@deals_me`, `@Sal7lyEgypt`, `@OffersEgyptofficial`.
   a source/sample tag is not proof of ownership. Set `AMAZON_ASSOCIATE_TAG`,
   the matching marketplace, and only then `AMAZON_TAG_CONFIRMED=1`. Otherwise
   leave confirmation at `0`; affiliate/API publishing remains blocked.
-- Adding the bot to `@deal_test` is not enough: give it administrator **Post
-  messages** permission. Join sources with the secondary listener account.
+- Add the bot as an administrator with **Post messages** permission in every
+  production channel in `TARGET_CHANNELS`. Join sources with the secondary
+  listener account.
 
-Local checks verified listener login, earlier plain-link/photo posting, newest
-message reads from all three sources, bounded periodic monitoring, and read-only
-Amazon product-title lookup. At the newest-message test, the sources contained
-non-Amazon posts or multi-product promotion pages, so **no new message was
-published**. Live delivery of a newly title-replaced offer remains unverified
-until an eligible newest product post is available. Admin commands, Docker
-deployment and the soak test remain unverified.
+Local checks verified listener login, earlier plain-link/photo posting to a
+staging channel, newest message reads from all three sources, bounded periodic
+monitoring, and read-only Amazon product-title lookup. Staging results do not
+verify production channel permissions or deployment. At the newest-message
+test, the sources contained non-Amazon posts or multi-product promotion pages,
+so **no new message was published**. Live delivery of a newly title-replaced
+offer remains unverified until an eligible newest product post is available.
+Admin commands, Docker deployment and the soak test remain unverified.
 See [RUNBOOK.md](RUNBOOK.md) for Windows-first testing, Docker and VPS migration.
 
 ## Requirements
@@ -249,14 +252,17 @@ your own confirmed tag, regardless of `AMAZON_LINK_MODE`.
   cached until a minute before expiry; a `401` triggers one refresh + retry.
 - **Fetch:** one `SearchItems` request per keyword per cycle (max 10 items),
   with `minSavingPercent=AMAZON_MIN_DISCOUNT_PCT`, the `x-marketplace` header,
-  and only title/image/price resources to conserve quota.
+  and only title/image/price resources to conserve quota. `SearchIndex` is
+  omitted, so Amazon's default `All` search index applies ([SearchItems
+  reference](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/api-reference/operations/search-items));
+  `AMAZON_KEYWORDS` contains query terms, not category names.
 - **Normalize:** the buy-box, new, in-stock listing wins. Price comes from
   `offersV2`, list price from `savingBasis`, discount from `savings.percentage`
   (computed when absent). The affiliate tag is forced onto the product link.
-- **Store:** offers use `source_type=amazon`, `source_channel=amazon`, and the
-  search keyword as `category` (usable by `ROUTE_RULES`). Exact-hash dedupe is
-  shared with Telegram; a changed price hashes differently on purpose, so price
-  drops can be posted as new deals.
+- **Store:** offers use `source_type=amazon`, `source_channel=amazon`, and keep
+  the search term as category metadata for `ROUTE_RULES`; it does not restrict
+  Amazon's category search. Exact-hash dedupe is shared with Telegram; a changed
+  price hashes differently on purpose, so price drops can be posted as new deals.
 - **Failures:** one bad keyword or item cannot stop the cycle; `--once` exits
   non-zero when any search failed, so cron/alerts can notice. `last_amazon_poll`
   is only updated when at least one search succeeded.
@@ -293,8 +299,9 @@ pytest tests/test_filters.py
 - `CHANNEL_MODE=all` sends every offer to every target. `CHANNEL_MODE=route`
   matches `ROUTE_RULES` (`ar`, `en`, `*`, or a category/keyword) and falls back
   to the first target channel when nothing matches.
-- Uses `offers.post_text` when present; Amazon-poller rows fall back to a
-  generated title/price/link message.
+- Publishes the product title followed by the stored Amazon URL as a visible
+  link; affiliate mode uses the confirmed tagged URL. Amazon-poller rows use
+  the same title-and-link format.
 - Photos are sent with the text as a caption. Text longer than Telegram's
   1024 UTF-16-unit caption limit is sent as a separate message after the photo.
   A failed photo falls back to text-only.

@@ -20,9 +20,20 @@ from typing import Optional
 
 from telegram.error import RetryAfter, TelegramError
 
+from urllib.parse import urlsplit
+
 from . import db
 from .config import CHANNEL_MODE_ROUTE, Config
-from .links import fallback_text, has_owned_amazon_links, has_plain_amazon_links, truncate_post_text
+from .links import (
+    clean_url,
+    extract_asin,
+    fallback_text,
+    has_owned_amazon_links,
+    has_plain_amazon_links,
+    is_amazon_link,
+    is_short_amazon_link,
+    truncate_post_text,
+)
 from .models import StoredOffer
 from .runtime import notify_error
 from .utils import contains_arabic, hours_ago_iso, utf16_length
@@ -42,10 +53,42 @@ class BroadcastResult:
 
 
 # --------------------------------------------------------------------- text
+def short_link_for_offer(offer: StoredOffer) -> str:
+    """Return a short ``https://link.amazon/<asin>`` link when possible."""
+    link = (offer.link or "").strip()
+    if not link or not is_amazon_link(link):
+        return ""
+    if is_short_amazon_link(link):
+        return link
+    asin = extract_asin(link)
+    if asin:
+        return f"https://link.amazon/{asin}"
+    return ""
+
+
+def display_link_for_offer(offer: StoredOffer) -> str:
+    """Direct product URL without tags, e.g. ``https://www.amazon.eg/dp/<asin>``."""
+    link = (offer.link or "").strip()
+    if not link or not is_amazon_link(link):
+        return ""
+    parts = urlsplit(clean_url(link))
+    asin = extract_asin(link)
+    if not asin:
+        return ""
+    netloc = parts.netloc.lower()
+    return f"https://{netloc}/dp/{asin}"
+
+
 def text_for_offer(offer: StoredOffer) -> str:
-    """Copied/branded text when present, otherwise a generated title/price."""
-    text = (offer.post_text or fallback_text(offer)).strip()
-    return text or offer.title
+    """Return the product title with its Amazon URL as a visible link."""
+    title = (offer.title or "").strip()
+    link = (offer.link or "").strip()
+    text = title or (offer.post_text or fallback_text(offer)).strip()
+    if not text:
+        text = link
+    if link and link not in text:
+        text = f"{text}\n{link}" if text else link
+    return text
 
 
 def clip_text(
@@ -118,11 +161,15 @@ async def send_offer(bot, channel: str, offer: StoredOffer) -> Optional[int]:
             if offer.image_path and Path(offer.image_path).is_file():
                 with open(offer.image_path, "rb") as handle:
                     message = await bot.send_photo(
-                        chat_id=channel, photo=handle, caption=caption
+                        chat_id=channel,
+                        photo=handle,
+                        caption=caption,
                     )
             elif offer.image_url:
                 message = await bot.send_photo(
-                    chat_id=channel, photo=offer.image_url, caption=caption
+                    chat_id=channel,
+                    photo=offer.image_url,
+                    caption=caption,
                 )
             else:
                 message = None
@@ -136,7 +183,9 @@ async def send_offer(bot, channel: str, offer: StoredOffer) -> Optional[int]:
         except (TelegramError, OSError) as exc:
             log.warning("photo failed for offer #%d on %s: %s", offer.id, channel, exc)
 
-    message = await bot.send_message(chat_id=channel, text=text)
+    message = await bot.send_message(
+        chat_id=channel, text=text
+    )
     if not photo_sent:
         return int(message.message_id)
     # Photo without caption already carries the media; this text is the deal.
@@ -177,11 +226,23 @@ async def deliver_offer(
 
 
 # --------------------------------------------------------------------- cycle
-def _safe_links(body: str, primary_link: str, config: Config) -> bool:
+def _safe_links(body: str, offer: StoredOffer, config: Config) -> bool:
+    """Validate the Amazon URL included in the outgoing post.
+
+    Safety checks ensure the visible product URL is an owned Amazon link.
+    """
+    if not config.require_amazon_link:
+        return True
+
     if config.amazon_link_mode == "plain":
-        return has_plain_amazon_links(body, primary_link, marketplace=config.amazon_marketplace)
+        return has_plain_amazon_links(
+            body, offer.link, marketplace=config.amazon_marketplace
+        )
+
     return has_owned_amazon_links(
-        body, primary_link, marketplace=config.amazon_marketplace,
+        body,
+        offer.link,
+        marketplace=config.amazon_marketplace,
         partner_tag=config.amazon_associate_tag or "",
     )
 
@@ -251,9 +312,10 @@ async def broadcast_once(
                 break  # do not loop on the same pending offer
 
             queued_text = text_for_offer(offer)
+            safety_body = queued_text + "\n" + (offer.post_text or "")
             if config.require_amazon_link and not all(
-                _safe_links(body, offer.link, config)
-                for body in (queued_text, clip_text(queued_text, link=offer.link))
+                _safe_links(body, offer, config)
+                for body in (safety_body, clip_text(safety_body, link=offer.link))
             ):
                 delivery_id = db.ensure_delivery(conn, offer.id, channel)
                 reason = "affiliate safety check failed" if config.amazon_link_mode == "affiliate" else "plain-link safety check failed"

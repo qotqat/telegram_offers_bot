@@ -10,27 +10,53 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import time
 from contextlib import nullcontext
 
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+from urllib.parse import urlsplit
 
 from telethon import TelegramClient, events
 from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
 from telethon.utils import get_inner_text, get_peer_id
 
 from . import db, filters
+from .amazon import fallback_by_title
 from .config import Config
-from .ingest import BuildFailure, build_offer, pick_deal_url, replace_title
+from .ingest import BuildFailure, build_offer, make_content_hash, pick_deal_url
 from .links import (
-    affiliate_link, build_post_text, extract_asin, has_owned_amazon_links,
-    has_plain_amazon_links, is_amazon_link, post_urls, resolve_foreign_amazon_links
+    affiliate_link, clean_url, extract_asin,
+    is_amazon_link, post_urls,
+    resolve_foreign_amazon_links,
 )
+from .models import Offer
 from .products import ProductLookupError, fetch_product_title
 from .runtime import notify_error
 
 log = logging.getLogger(__name__)
+
+
+# If a foreign shortener/domain fails to resolve to Amazon, skip it for a while
+# so one dead domain does not block catch-up on every poll.
+FOREIGN_DOMAIN_COOLDOWN_SECONDS = 300.0
+_foreign_domain_failures: dict[str, float] = {}
+
+
+def _foreign_domain_host(url: str) -> str:
+    try:
+        return (urlsplit(clean_url(url)).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _foreign_domain_cooled(url: str, now: float | None = None) -> bool:
+    host = _foreign_domain_host(url)
+    if not host:
+        return False
+    until = _foreign_domain_failures.get(host, 0.0)
+    return until > (time.monotonic() if now is None else now)
 
 
 Resolver = Callable[[str], Optional[str]]
@@ -152,6 +178,91 @@ async def process_message(
         )
 
 
+async def _candidate_for_url(
+    url: str,
+    text: str,
+    config: Config,
+    *,
+    resolver: Optional[Resolver] = None,
+    title_fetcher: Optional[Callable[[str], str]] = None,
+) -> Optional[Offer]:
+    """Try to turn one URL into a qualifying Amazon Offer (discount + image)."""
+    partner_tag = (
+        config.amazon_associate_tag if config.amazon_link_mode == "affiliate" else ""
+    )
+    rewritten = await asyncio.to_thread(
+        affiliate_link,
+        url,
+        marketplace=config.amazon_marketplace,
+        partner_tag=partner_tag or "",
+        resolver=resolver,
+    )
+    candidate: Optional[Offer] = None
+
+    if rewritten and extract_asin(rewritten):
+        try:
+            candidate = await asyncio.to_thread(
+                build_offer, text, [url], source_channel="", source_msg_id=None
+            )
+        except (BuildFailure, ValueError):
+            candidate = None
+        if candidate is not None and candidate.discount_pct:
+            candidate.link = rewritten
+            # If Amazon API can provide the product image, use it when missing.
+            if not candidate.image_url:
+                fallback = await asyncio.to_thread(fallback_by_title, text, config)
+                if (
+                    fallback is not None
+                    and extract_asin(fallback.link) == extract_asin(rewritten)
+                    and fallback.image_url
+                ):
+                    candidate.image_url = fallback.image_url
+            return candidate
+        # No discount parsed from source text: only accept via Amazon search if
+        # the same ASIN is found with a discount and an image.
+        if rewritten and is_amazon_link(url):
+            fallback = await asyncio.to_thread(fallback_by_title, text, config)
+            if (
+                fallback is not None
+                and extract_asin(fallback.link) == extract_asin(rewritten)
+                and fallback.discount_pct
+                and fallback.image_url
+            ):
+                return fallback
+        return None
+    if not is_amazon_link(url):
+        candidate = await asyncio.to_thread(fallback_by_title, text, config)
+        if candidate is not None and candidate.discount_pct and candidate.image_url:
+            return candidate
+    return None
+
+
+async def select_offer_for_post(
+    text: str,
+    urls: Iterable[str],
+    config: Config,
+    *,
+    resolver: Optional[Resolver] = None,
+    title_fetcher: Optional[Callable[[str], str]] = None,
+) -> Optional[Offer]:
+    """Return the first URL that yields a qualifying Amazon offer.
+
+    Qualifying means positive discount and non-empty image URL. Later URLs are
+    skipped when an earlier one qualifies.
+    """
+    for url in urls:
+        candidate = await _candidate_for_url(
+            url,
+            text,
+            config,
+            resolver=resolver,
+            title_fetcher=title_fetcher,
+        )
+        if candidate is not None:
+            return candidate
+    return None
+
+
 async def _process_message(
     client: TelegramClient,
     message,
@@ -181,88 +292,79 @@ async def _process_message(
 
     # A source may post a third-party redirect (for example 3rrood.com) that
     # lands on Amazon with the source's affiliate tag. Follow those links
-    # before deciding the post has no Amazon link.
+    # before deciding the post has no Amazon link. Skip domains that have
+    # recently failed, so one dead shortener does not block catch-up.
     foreign_links: dict[str, str] = {}
     if config.require_amazon_link and urls:
-        foreign_links = await asyncio.to_thread(
-            resolve_foreign_amazon_links,
-            urls,
-            resolver=resolver,
-        )
+        now = time.monotonic()
+        eligible_urls = [u for u in urls if not _foreign_domain_cooled(u, now)]
+        if eligible_urls:
+            foreign_links = await asyncio.to_thread(
+                resolve_foreign_amazon_links,
+                eligible_urls,
+                resolver=resolver,
+            )
+            resolved_canonical = {
+                clean_url(value) for value in foreign_links.values() if clean_url(value)
+            }
+            for url in eligible_urls:
+                if is_amazon_link(url) or clean_url(url) in resolved_canonical:
+                    continue
+                host = _foreign_domain_host(url)
+                if host:
+                    _foreign_domain_failures[host] = (
+                        time.monotonic() + FOREIGN_DOMAIN_COOLDOWN_SECONDS
+                    )
         if not amazon_urls:
             amazon_urls = list(foreign_links.values())
 
-    if config.require_amazon_link and not amazon_urls:
-        log.info("skip %s/%s: no Amazon link", channel_label, msg_id)
-        return None
-
-    candidate_urls = amazon_urls if amazon_urls else urls
-    product_title = None
-    post_text = None
-    if amazon_urls:
-        config.require_amazon_links()
-        partner_tag = config.amazon_associate_tag if config.amazon_link_mode == "affiliate" else ""
-        rewritten = await asyncio.to_thread(
-            affiliate_link, pick_deal_url(amazon_urls) or "",
-            marketplace=config.amazon_marketplace, partner_tag=partner_tag or "",
-            resolver=resolver,
+    if config.require_amazon_link:
+        offer = await select_offer_for_post(
+            text, urls, config, resolver=resolver, title_fetcher=title_fetcher,
         )
-        if rewritten is None:
-            log.warning("skip %s/%s: Amazon link could not be resolved/rebuilt", channel_label, msg_id)
+        if offer is None:
+            log.info("skip %s/%s: no qualifying Amazon offer", channel_label, msg_id)
             return None
-        if not extract_asin(rewritten):
-            log.info("skip %s/%s: Amazon URL is not an individual product (no ASIN)", channel_label, msg_id)
-            return None
-        product_url = f"https://{config.amazon_marketplace}/dp/{extract_asin(rewritten)}"
-        try:
-            product_title = await asyncio.to_thread(title_fetcher or fetch_product_title, product_url)
-            if not isinstance(product_title, str) or not product_title.strip():
-                raise ProductLookupError("Amazon returned an empty product title")
-            product_title = " ".join(product_title.split())
-        except ProductLookupError as exc:
-            log.warning("skip %s/%s: Amazon title lookup unavailable: %s", channel_label, msg_id, exc)
-            return None
-        post = await asyncio.to_thread(
-            build_post_text, text,
-            primary_link=rewritten, source_names=source_names,
-            source_usernames=source_usernames, marketplace=config.amazon_marketplace,
-            partner_tag=partner_tag or "", brand_name=config.brand_name,
-            brand_username=config.brand_username, brand_url=config.brand_url,
-            resolver=resolver,
-            foreign_links=foreign_links,
-        )
-        if post.failed:
-            log.warning("skip %s/%s: %d Amazon link(s) could not be rewritten",
-                        channel_label, msg_id, len(post.failed))
-            return None
-        post_text = replace_title(post.text, product_title, post_urls(post.text))
-        if rewritten not in post_text:
-            post_text = f"{post_text}\n\n{rewritten}"
-        valid_links = (
-            has_plain_amazon_links(post_text, rewritten, marketplace=config.amazon_marketplace)
-            if config.amazon_link_mode == "plain" else has_owned_amazon_links(
-                post_text, rewritten, marketplace=config.amazon_marketplace,
-                partner_tag=partner_tag or "",
+        offer.source_channel = channel_label
+        offer.source_msg_id = int(msg_id) if msg_id is not None else None
+        offer.content_hash = make_content_hash(offer.title, offer.link, offer.price)
+    else:
+        candidate_urls = amazon_urls if amazon_urls else urls
+        product_title = None
+        if amazon_urls:
+            config.require_amazon_links()
+            partner_tag = config.amazon_associate_tag if config.amazon_link_mode == "affiliate" else ""
+            rewritten = await asyncio.to_thread(
+                affiliate_link, pick_deal_url(amazon_urls) or "",
+                marketplace=config.amazon_marketplace, partner_tag=partner_tag or "",
+                resolver=resolver,
             )
-        )
-        if not valid_links:
-            log.warning("skip %s/%s: unsafe secondary Amazon link", channel_label, msg_id)
+            if rewritten and extract_asin(rewritten):
+                product_url = f"https://{config.amazon_marketplace}/dp/{extract_asin(rewritten)}"
+                try:
+                    product_title = await asyncio.to_thread(title_fetcher or fetch_product_title, product_url)
+                    if not isinstance(product_title, str) or not product_title.strip():
+                        raise ProductLookupError("Amazon returned an empty product title")
+                    product_title = " ".join(product_title.split())
+                except ProductLookupError as exc:
+                    log.warning("skip %s/%s: Amazon title lookup unavailable: %s", channel_label, msg_id, exc)
+                    return None
+            else:
+                log.warning("skip %s/%s: Amazon link could not be resolved/rebuilt", channel_label, msg_id)
+                return None
+        try:
+            offer = build_offer(
+                text, candidate_urls, source_channel=channel_label,
+                source_msg_id=int(msg_id) if msg_id is not None else None,
+                title=product_title,
+            )
+        except BuildFailure as exc:
+            log.info("skip %s/%s: %s", channel_label, msg_id, exc)
             return None
-        candidate_urls = [rewritten]
-
-    try:
-        offer = build_offer(
-            text, candidate_urls, source_channel=channel_label,
-            source_msg_id=int(msg_id) if msg_id is not None else None,
-            title=product_title,
-        )
-    except BuildFailure as exc:
-        log.info("skip %s/%s: %s", channel_label, msg_id, exc)
-        return None
-    except ValueError as exc:
-        log.warning("invalid offer %s/%s: %s", channel_label, msg_id, exc)
-        return None
-    offer.post_text = post_text
+        except ValueError as exc:
+            log.warning("invalid offer %s/%s: %s", channel_label, msg_id, exc)
+            return None
+        offer.post_text = None
 
     decision = filters.evaluate_offer(conn, offer, config)
 

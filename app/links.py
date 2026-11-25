@@ -11,6 +11,8 @@ import html
 import ipaddress
 import logging
 import re
+import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Mapping, Optional
@@ -55,9 +57,13 @@ _SHORT_HOSTS = {
 }
 
 _URL_RE = re.compile(
-    r"https?://[^\s<>\"']+|(?<![\w@./-])(?:[a-z0-9-]+\.)*(?:"
-    + "|".join(re.escape(host) for host in (*_AMAZON_DOMAINS, *sorted(_SHORT_HOSTS)))
-    + r")(?![\w.-])(?:[/?#][^\s<>\"']*)?",
+    r"(?:"
+    r"https?://[^\s<>\"']+"
+    r"|"
+    r"www\.(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:/[^\s<>\"']*)?"
+    r"|"
+    r"(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?/[^\s<>\"']*"
+    r")",
     re.IGNORECASE,
 )
 _ASIN_PATH_RE = re.compile(
@@ -94,6 +100,15 @@ _USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0 Safari/537.36"
 )
+_RESOLVE_USER_AGENTS = [
+    _USER_AGENT,
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Mozilla/5.0 (compatible; TelegramBot/2.0)",
+]
+_RESOLVE_TIMEOUT = 20.0
+_RESOLVE_MAX_RETRIES = 3
+_RESOLVE_BACKOFF_SECONDS = (0.25, 0.5, 1.0)
+_RESOLVE_RETRY_STATUSES = {404, 429, 500, 502, 503, 504}
 
 _MAX_REDIRECT_HOPS = 6
 _HTML_REDIRECT_BYTES = 64 * 1024
@@ -173,12 +188,40 @@ def _amazon_parts(url: str):
     except ValueError:
         return None
 
+def clean_url(url: str) -> str:
+    """Strip surrounding whitespace/punctuation, add a scheme for bare hosts,
+    and drop the fragment. ``www.amazon.eg/dp/X?tag=y`` ->
+    ``https://www.amazon.eg/dp/X?tag=y``."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    url = url.strip(_TRAILING_PUNCTUATION)
+    if "://" not in url and not url.startswith("//"):
+        url = "https://" + url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+
+def truncate_utf16(text: str, limit: int) -> str:
+    """Return ``text`` trimmed so it fits in ``limit`` UTF-16 code units."""
+    if not text or limit <= 0:
+        return ""
+    if len(text.encode("utf-16-le")) <= limit * 2:
+        return text
+    cut = min(len(text), limit)
+    while cut > 0 and len(text[:cut].encode("utf-16-le")) > limit * 2:
+        cut -= 1
+    return text[:cut]
 
 def is_amazon_link(url: str) -> bool:
+    url = clean_url(url)
     return _amazon_parts(url) is not None
 
 
 def is_short_amazon_link(url: str) -> bool:
+    url = clean_url(url)
     parts = _amazon_parts(url)
     if parts is None:
         return False
@@ -215,7 +258,18 @@ def extract_asin(url: str) -> Optional[str]:
     if match:
         path_asin = match.group(1).upper()
         # Never attach one product's source price/photo to another query ASIN.
-        return path_asin if not query_asins or query_asins == {path_asin} else None
+        if not query_asins or query_asins == {path_asin}:
+            return path_asin
+        return None
+    if is_short_amazon_link(cleaned):
+        short_match = re.search(
+            r"/(?P<asin>[A-Za-z0-9]{10})(?:[/?#]|$)", parts.path, re.IGNORECASE
+        )
+        if short_match:
+            short_asin = short_match.group("asin").upper()
+            if not query_asins or query_asins == {short_asin}:
+                return short_asin
+            return None
     return next(iter(query_asins)) if len(query_asins) == 1 else None
 
 
@@ -295,8 +349,13 @@ def _html_redirect_target(body: bytes, base: str) -> Optional[str]:
     target = urljoin(base, target)
     return target if _is_public_http_url(target) else None
     
-def resolve_amazon_url(url: str, *, timeout: float = 10.0) -> Optional[str]:
-    """Follow HTTP and HTML redirects and return the final URL, or None."""
+def resolve_amazon_url(url: str, *, timeout: float = _RESOLVE_TIMEOUT) -> Optional[str]:
+    """Follow HTTP and HTML redirects, retrying transient failures.
+
+    Returns the final URL, or None after retries. Short-link providers like
+    ``link.amazon``/``amzn.to`` sometimes return 503 or time out; retrying with
+    a slightly different UA and backoff recovers many of those.
+    """
     if url in _RESOLVE_CACHE:
         return _RESOLVE_CACHE[url]
 
@@ -305,45 +364,65 @@ def resolve_amazon_url(url: str, *, timeout: float = 10.0) -> Optional[str]:
         return None
 
     final: Optional[str] = None
-    for _ in range(_MAX_REDIRECT_HOPS):
-        # A direct Amazon product URL needs no network request.
-        if is_amazon_link(current) and not is_short_amazon_link(current):
-            final = current
-            break
+    last_error: Optional[Exception] = None
+    for attempt in range(_RESOLVE_MAX_RETRIES):
+        if attempt > 0:
+            time.sleep(0.5)
+        for _ in range(_MAX_REDIRECT_HOPS):
+            # A direct Amazon product URL needs no network request.
+            if is_amazon_link(current) and not is_short_amazon_link(current):
+                final = current
+                break
 
-        request = urllib.request.Request(
-            current,
-            headers={
-                "User-Agent": _USER_AGENT,
-                "Accept": "text/html,*/*",
-                "Accept-Encoding": "identity",
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                final = response.geturl()
-                body = (
-                    b""
-                    if is_amazon_link(final)
-                    else response.read(_HTML_REDIRECT_BYTES)
-                )
-        except Exception as exc:  # noqa: BLE001 - one bad link must not kill ingestion
-            log.warning("could not resolve link %s: %s", current, exc)
-            final = None
-            break
+            user_agent = _RESOLVE_USER_AGENTS[attempt % len(_RESOLVE_USER_AGENTS)]
+            request = urllib.request.Request(
+                current,
+                headers={
+                    "User-Agent": user_agent,
+                    "Accept": "text/html,*/*",
+                    "Accept-Encoding": "identity",
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    final = response.geturl()
+                    body = (
+                        b""
+                        if is_amazon_link(final)
+                        else response.read(_HTML_REDIRECT_BYTES)
+                    )
+            except OSError as exc:  # URLError, HTTPError, TimeoutError, socket errors
+                status = getattr(exc, "code", None)
+                log.warning("could not resolve link %s: %s", current, exc)
+                last_error = exc
+                final = None
+                if status in _RESOLVE_RETRY_STATUSES or status is None:
+                    break
+            except Exception as exc:  # noqa: BLE001 - one bad link must not kill ingestion
+                log.warning("could not resolve link %s: %s", current, exc)
+                last_error = exc
+                final = None
+                break
 
-        if not final or is_amazon_link(final):
-            break
+            if not final or is_amazon_link(final):
+                break
 
-        target = _html_redirect_target(body, final)
-        if not target or target == current:
+            target = _html_redirect_target(body, final)
+            if not target or target == current:
+                break
+            current = target
+
+        if final is not None:
             break
-        current = target
+        if attempt < _RESOLVE_MAX_RETRIES - 1:
+            time.sleep(_RESOLVE_BACKOFF_SECONDS[attempt])
 
     if final is not None:
         if len(_RESOLVE_CACHE) > 2048:
             _RESOLVE_CACHE.clear()
         _RESOLVE_CACHE[url] = final
+    elif last_error is not None:
+        log.info("could not resolve %s after retries: %s", url, last_error)
     return final
 
 def resolve_foreign_amazon_links(
@@ -479,6 +558,33 @@ def has_owned_amazon_links(
     return True
 
 
+def has_our_amazon_link(
+    body: str,
+    primary_link: str,
+    *,
+    marketplace: str,
+    partner_tag: str,
+) -> bool:
+    """True if ``body`` contains at least one Amazon URL carrying our tag.
+
+    Unlike ``has_owned_amazon_links`` (which is vacuously true when no Amazon
+    link is present at all), this returns ``False`` for bodies that only
+    contain non-Amazon links — including unresolved third-party redirects.
+    """
+    if not body:
+        return False
+    if primary_link and primary_link in body:
+        return True
+
+    for url in post_urls(body):
+        cleaned = clean_url(url)
+        if not cleaned or not is_amazon_link(cleaned):
+            continue
+        tags = dict(parse_qsl(urlsplit(cleaned).query))
+        if tags.get("tag") == partner_tag:
+            return True
+    return False
+    
 def has_plain_amazon_links(text: str, primary_link: str, *, marketplace: str) -> bool:
     """Only canonical product URLs, with no source attribution or short redirects."""
     if not is_amazon_link(primary_link):
@@ -510,12 +616,17 @@ def rewrite_amazon_links(
         cleaned = raw.rstrip(_TRAILING_PUNCTUATION)
         trailing = raw[len(cleaned):]
 
-        target = cleaned
-        if not is_amazon_link(cleaned):
-            target = foreign.get(cleaned) or ""
+        normalized = clean_url(cleaned)
+        target = normalized
+        if not is_amazon_link(normalized):
+            target = (
+                foreign.get(cleaned)
+                or foreign.get(normalized)
+                or ""
+            )
             if not target:
                 return raw
-
+                
         link = affiliate_link(
             target,
             marketplace=marketplace,
@@ -666,4 +777,5 @@ __all__ = [
     "rewrite_amazon_links",
     "truncate_post_text",
     "replace_source_names",
+    "has_our_amazon_link",
 ]

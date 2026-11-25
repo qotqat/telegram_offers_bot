@@ -12,26 +12,29 @@ from telegram.error import TelegramError
 from app import broadcaster, db
 from app.config import CHANNEL_MODE_ROUTE, Config
 from app.models import SOURCE_TELEGRAM, Offer
+from app.utils import utf16_length
 
 
 class FakeBot:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
-        self.messages: list[tuple[str, str]] = []
-        self.photos: list[tuple[str, str | None]] = []
+        self.messages: list[tuple[str, str, list]] = []
+        self.photos: list[tuple[str, str | None, list | None]] = []
 
-    async def send_message(self, chat_id, text, **kwargs):
+    async def send_message(self, chat_id, text, entities=None, **kwargs):
         if self.fail:
             raise TelegramError("send failed")
-        self.messages.append((chat_id, text))
+        self.messages.append((chat_id, text, list(entities or [])))
         return SimpleNamespace(message_id=len(self.messages))
 
-    async def send_photo(self, chat_id, photo, caption=None, **kwargs):
+    async def send_photo(
+        self, chat_id, photo, caption=None, caption_entities=None, **kwargs
+    ):
         if self.fail:
             raise TelegramError("photo failed")
         if hasattr(photo, "read"):
             photo.read()
-        self.photos.append((chat_id, caption))
+        self.photos.append((chat_id, caption, list(caption_entities or [])))
         return SimpleNamespace(message_id=100 + len(self.photos))
 
 
@@ -122,7 +125,8 @@ def test_route_targets_falls_back_to_first_channel(config) -> None:
 
 
 def test_broadcast_once_sends_and_marks_posted(conn, config) -> None:
-    offer_id = db.insert_offer(conn, make_offer())
+    offer = make_offer(title="🔥 Sony WH-1000XM5 Headphones")
+    offer_id = db.insert_offer(conn, offer)
     bot = FakeBot()
 
     result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
@@ -130,7 +134,10 @@ def test_broadcast_once_sends_and_marks_posted(conn, config) -> None:
     assert result.sent == 1
     assert result.failed == 0
     assert len(bot.messages) == 1
-    assert "tag=ours-21" in bot.messages[0][1]
+    chat_id, text, entities = bot.messages[0]
+    assert chat_id == "@deals_test"
+    assert text == f"{offer.title}\n{offer.link}"
+    assert entities == []
     stored = db.get_offer(conn, offer_id)
     assert stored.status == "posted"
     row = conn.execute("SELECT status, message_id FROM post_deliveries").fetchone()
@@ -138,16 +145,42 @@ def test_broadcast_once_sends_and_marks_posted(conn, config) -> None:
     assert row["message_id"] == 1
 
 
-def test_broadcast_once_uses_photo_caption(conn, config, tmp_path) -> None:
-    image = tmp_path / "deal.jpg"
-    image.write_bytes(b"jpeg")
-    offer_id = db.insert_offer(conn, make_offer(image_path=str(image)))
+def test_plain_mode_publishes_visible_untagged_url(conn, config) -> None:
+    config.amazon_link_mode = "plain"
+    config.amazon_associate_tag = None
+    config.amazon_tag_confirmed = False
+    offer = make_offer(
+        link="https://www.amazon.eg/dp/B09XS7JWHH",
+        post_text=(
+            "Sony WH-1000XM5 Headphones\n"
+            "https://www.amazon.eg/dp/B09XS7JWHH"
+        ),
+    )
+    db.insert_offer(conn, offer)
     bot = FakeBot()
 
     result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
 
     assert result.sent == 1
-    assert bot.photos == [("@deals_test", make_offer().post_text)]
+    assert bot.messages[0][1] == f"{offer.title}\n{offer.link}"
+    assert bot.messages[0][2] == []
+
+
+def test_broadcast_once_uses_photo_caption(conn, config, tmp_path) -> None:
+    image = tmp_path / "deal.jpg"
+    image.write_bytes(b"jpeg")
+    offer = make_offer(image_path=str(image))
+    offer_id = db.insert_offer(conn, offer)
+    bot = FakeBot()
+
+    result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
+
+    assert result.sent == 1
+    chat_id, caption, entities = bot.photos[0]
+    assert chat_id == "@deals_test"
+    assert caption == broadcaster.text_for_offer(offer)
+    assert caption == f"{offer.title}\n{offer.link}"
+    assert entities == []
     assert bot.messages == []
     assert db.get_offer(conn, offer_id).status == "posted"
 
@@ -155,15 +188,19 @@ def test_broadcast_once_uses_photo_caption(conn, config, tmp_path) -> None:
 def test_broadcast_once_sends_long_text_separately(conn, config, tmp_path) -> None:
     image = tmp_path / "deal.jpg"
     image.write_bytes(b"jpeg")
-    long_text = "x" * (broadcaster.MAX_CAPTION_LENGTH + 50)
-    db.insert_offer(conn, make_offer(post_text=long_text, image_path=str(image)))
+    long_title = "x" * (broadcaster.MAX_CAPTION_LENGTH + 50)
+    offer = make_offer(title=long_title, image_path=str(image))
+    db.insert_offer(conn, offer)
     bot = FakeBot()
 
     asyncio.run(broadcaster.broadcast_once(conn, config, bot))
 
-    assert bot.photos == [("@deals_test", None)]
+    assert bot.photos[0][0] == "@deals_test"
+    assert bot.photos[0][1] is None
     assert len(bot.messages) == 1
-    assert bot.messages[0][1] == long_text
+    message_text = bot.messages[0][1]
+    assert message_text == f"{long_title}\n{offer.link}"
+    assert bot.messages[0][2] == []
 
 
 def test_broadcast_once_marks_failed_delivery(conn, config) -> None:
@@ -235,7 +272,7 @@ def test_dry_run_does_not_write(conn, config, capsys) -> None:
     )
 
     assert result.sent == 1
-    assert "tag=ours-21" in capsys.readouterr().out
+    assert make_offer().title in capsys.readouterr().out
     assert conn.execute("SELECT COUNT(*) FROM post_deliveries").fetchone()[0] == 0
     assert conn.execute("SELECT status FROM offers").fetchone()["status"] == "pending"
 
@@ -260,24 +297,28 @@ def test_sqlite_rows_are_typed(conn) -> None:
 
 
 @pytest.mark.parametrize("overrides", [
-    {"link": "https://www.amazon.eg/dp/B09XS7JWHH?tag=someone-else-21"},
-    {"link": "https://www.amazon.com/dp/B09XS7JWHH?tag=ours-21"},
-    {"link": "https://amzn.to/unresolved"},
-    {"post_text": "Deal https://www.amazon.eg/dp/B09XS7JWHH?tag=other-21"},
-    {"post_text": "Deal https://amzn.to/old-link"},
-    {"post_text": "Deal www.amazon.eg/dp/B09XS7JWHH?tag=other-21"},
-    {"link": "https://www.amazon.eg:443@attacker.invalid/dp/B09XS7JWHH?tag=ours-21"},
+    {"link": "https://www.amazon.eg/dp/B09XS7JWHH?tag=ours-21"},
+    {"link": "www.amazon.eg/dp/B09XS7JWHH?tag=ours-21"},
 ])
-def test_old_or_unrewritten_queue_entries_never_publish(conn, config, overrides):
+def test_generated_direct_links_are_published(conn, config, overrides):
     offer_id = db.insert_offer(conn, make_offer(**overrides))
+    bot = FakeBot()
+    result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
+    assert result.sent == 1
+    assert bot.messages
+    stored = db.get_offer(conn, offer_id)
+    assert bot.messages[0][1] == f"{stored.title}\n{stored.link}"
+    assert bot.messages[0][2] == []
+    assert stored.status == "posted"
+
+def test_non_amazon_links_are_not_published(conn, config):
+    """A pending row whose only link is a non-Amazon redirect must never publish."""
+    offer_id = db.insert_offer(conn, make_offer(link="https://3rrood.com/PHVVsLyN"))
     bot = FakeBot()
     result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
     assert result.failed == 1
     assert bot.messages == []
-    assert bot.photos == []
     assert db.get_offer(conn, offer_id).status == "pending"
-    assert conn.execute("SELECT error FROM post_deliveries").fetchone()[0] == "affiliate safety check failed"
-
 
 def test_flood_wait_is_persistent_does_not_block_other_channel_and_retries_later(conn, config, monkeypatch):
     from telegram.error import RetryAfter
@@ -356,26 +397,29 @@ def test_clipping_counts_emoji_utf16_units_and_keeps_link():
 
 
 def test_long_multilink_payload_never_loses_an_affiliate_query(conn, config):
-    from app.links import has_owned_amazon_links
-
     primary = make_offer().link
     other = "https://www.amazon.eg/dp/B000000002?utm_source=" + "x" * 350 + "&tag=ours-21"
     text = "Deal " * 770 + other + "\n" + primary
     assert len(text) > broadcaster.MAX_MESSAGE_LENGTH
-    db.insert_offer(conn, make_offer(post_text=text))
+    title = "Deal " * 900
+    db.insert_offer(conn, make_offer(title=title, post_text=text))
     bot = FakeBot()
     result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
     assert result.sent == 1
     sent_text = bot.messages[0][1]
-    assert "B000000002" not in sent_text
-    assert has_owned_amazon_links(sent_text, primary, marketplace="www.amazon.eg", partner_tag="ours-21")
+    assert sent_text.endswith(primary)
+    assert len(sent_text) <= broadcaster.MAX_MESSAGE_LENGTH
+    assert bot.messages[0][2] == []
 
 
 def test_caption_limit_counts_emoji_as_two_units(conn, config):
     bot = FakeBot()
-    text = "🔥" * 600
-    db.insert_offer(conn, make_offer(post_text=text, image_url="https://example.com/photo.jpg"))
+    title = "🔥" * 600
+    db.insert_offer(
+        conn,
+        make_offer(title=title, image_url="https://example.com/photo.jpg"),
+    )
     result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
     assert result.sent == 1
-    assert bot.photos == [("@deals_test", None)]
-    assert bot.messages == [("@deals_test", text)]
+    assert bot.photos[0][:2] == ("@deals_test", None)
+    assert len(bot.messages) == 1

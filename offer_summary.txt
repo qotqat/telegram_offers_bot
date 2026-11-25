@@ -1,0 +1,5 @@
+id=1
+status=posted
+title=طين اسواني من سيميكس 1/2 كجم بني
+link=https://link.amazon/B0CH8DKDKN
+image_url=https://m.media-amazon.com/images/I/61htvb+sJnL._AC_SY300_SX300_QL70_ML2_.jpg

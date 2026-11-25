@@ -328,6 +328,51 @@ def test_item_to_offer_requires_a_title() -> None:
         item_to_offer(item, partner_tag="tag-20", marketplace="www.amazon.com")
 
 
+def test_fallback_by_title_returns_discounted_offer_with_image(tmp_path) -> None:
+    client = CreatorsClient(
+        "cred-id",
+        "cred-secret",
+        "tag-20",
+        transport=FakeTransport([token_ok(), search_ok([make_item()])]),
+    )
+    config = make_config(tmp_path)
+
+    offer = amazon.fallback_by_title(
+        "Sony WH-1000XM5 Wireless Headphones", config, client=client
+    )
+
+    assert offer is not None
+    assert offer.title == "Sony WH-1000XM5 Headphones"
+    assert offer.discount_pct == 25.0
+    assert offer.image_url == "https://img.example/large.jpg"
+    assert offer.link == "https://www.amazon.com/dp/B000TEST01?linkCode=ogi&tag=tag-20"
+
+
+def test_fallback_by_title_skips_items_without_discount_or_image(tmp_path) -> None:
+    no_discount = make_item(
+        offersV2={
+            "listings": [
+                {
+                    "price": {
+                        "money": {"amount": 360.0, "currency": "USD"},
+                        "savingBasis": {"money": {"amount": 360.0}},
+                    }
+                }
+            ]
+        },
+        images={},
+    )
+    client = CreatorsClient(
+        "cred-id",
+        "cred-secret",
+        "tag-20",
+        transport=FakeTransport([token_ok(), search_ok([no_discount])]),
+    )
+    config = make_config(tmp_path)
+
+    assert amazon.fallback_by_title("Sony WH-1000XM5", config, client=client) is None
+
+
 # ------------------------------------------------------------------- poller
 def test_poll_disabled_does_not_touch_network_or_db(tmp_path) -> None:
     config = make_config(

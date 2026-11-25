@@ -13,6 +13,7 @@ from app import db, listener
 from app.config import Config
 from app.ingest import pick_deal_url
 from app.listener import collect_urls, process_message
+from app.models import Offer, SOURCE_AMAZON
 
 
 def fake_message(
@@ -479,3 +480,56 @@ def test_third_party_redirect_link_is_resolved_and_rewritten(
     assert "3rrood.com" not in stored.post_text
     assert "their-21" not in stored.post_text
     assert "tag=ours-21" in stored.post_text
+
+
+def test_process_message_falls_back_to_amazon_api_title_search(
+    conn, amazon_config, monkeypatch
+) -> None:
+    fallback = Offer(
+        title="API Title Product",
+        link="https://www.amazon.eg/dp/B0CH8DKDKN?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="fallback-hash-1",
+        price=25.0,
+        currency="EGP",
+        image_url="https://img.example/large.jpg",
+    )
+    monkeypatch.setattr(listener, "affiliate_link", lambda *a, **k: None)
+    monkeypatch.setattr(listener, "fallback_by_title", lambda *a, **k: fallback)
+    message = fake_message(
+        msg_id=408,
+        text="Deal\n$10\nhttps://link.amazon/B0dpfzV4h",
+    )
+
+    offer_id = asyncio.run(
+        process_message(
+            FakeClient(), message, "@chan", conn=conn, config=amazon_config
+        )
+    )
+
+    assert offer_id is not None
+    stored = db.get_offer(conn, offer_id)
+    assert stored.title == "API Title Product"
+    assert stored.link == "https://www.amazon.eg/dp/B0CH8DKDKN?tag=ours-21"
+    assert stored.image_url == "https://img.example/large.jpg"
+    assert stored.status == "pending"
+
+
+def test_process_message_skips_when_title_fallback_has_no_discount(
+    conn, amazon_config, monkeypatch
+) -> None:
+    monkeypatch.setattr(listener, "affiliate_link", lambda *a, **k: None)
+    monkeypatch.setattr(listener, "fallback_by_title", lambda *a, **k: None)
+    message = fake_message(
+        msg_id=409,
+        text="Deal\n$10\nhttps://link.amazon/B0dpfzV4h",
+    )
+
+    offer_id = asyncio.run(
+        process_message(
+            FakeClient(), message, "@chan", conn=conn, config=amazon_config
+        )
+    )
+
+    assert offer_id is None
+    assert conn.execute("SELECT COUNT(*) FROM offers").fetchone()[0] == 0

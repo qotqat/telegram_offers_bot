@@ -49,8 +49,8 @@ def test_loads_valid_config() -> None:
     assert cfg.fuzzy_threshold == 90
     assert cfg.require_amazon_link is True
     assert cfg.brand_name == "Bosla Deals"
-    assert cfg.brand_username == "@deals_test"
-    assert cfg.brand_url == "https://t.me/deals_test"
+    assert cfg.brand_username == "@BoslaDeals"
+    assert cfg.brand_url == "https://t.me/BoslaDeals"
     assert cfg.amazon_associate_tag == "tag-20"
     assert cfg.amazon_marketplace == "www.amazon.eg"
     assert cfg.log_level == "DEBUG"
@@ -184,7 +184,7 @@ def test_amazon_options_parse() -> None:
     [
         ("MIN_DISCOUNT_PCT", "abc", "MIN_DISCOUNT_PCT"),
         ("MIN_DISCOUNT_PCT", "150", "MIN_DISCOUNT_PCT"),
-        ("POST_INTERVAL_SECONDS", "5", "POST_INTERVAL_SECONDS"),
+        ("POST_INTERVAL_SECONDS", "-1", "POST_INTERVAL_SECONDS"),
         ("MAX_POSTS_PER_HOUR", "0", "MAX_POSTS_PER_HOUR"),
         ("LOG_LEVEL", "verbose", "LOG_LEVEL"),
         ("TG_API_ID", "not-a-number", "TG_API_ID"),
@@ -225,7 +225,7 @@ def test_listener_requires_affiliate_tag_for_amazon_copying() -> None:
 def test_brand_defaults_and_overrides() -> None:
     defaults = Config.load(env=base_env())
     assert defaults.brand_name == "Bosla Deals"
-    assert defaults.brand_username == "@deals_test"
+    assert defaults.brand_username == "@BoslaDeals"
 
     custom = Config.load(
         env=base_env(

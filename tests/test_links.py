@@ -15,7 +15,7 @@ from app.links import (
     is_amazon_link,
     is_short_amazon_link,
     replace_source_names,
-    resolve_foreign_amazon_links
+    resolve_foreign_amazon_links,
     rewrite_amazon_links,
 )
 
@@ -85,6 +85,29 @@ def test_extract_asin_from_path_and_query() -> None:
     assert extract_asin("https://www.amazon.com/deals") is None
 
 
+def test_extract_asin_from_short_link_paths() -> None:
+    assert extract_asin("https://link.amazon/B0CH8DKDKN") == "B0CH8DKDKN"
+    assert extract_asin("https://amzn.to/B0CH8DKDKN") == "B0CH8DKDKN"
+    assert extract_asin("https://link.amazon/B0CH8DKDKN?tag=someone") == "B0CH8DKDKN"
+    assert extract_asin("https://link.amazon/B0CH8DKDKN?tag=a&tag=b") == "B0CH8DKDKN"
+    assert extract_asin("https://link.amazon/B0dpfzV4h") is None  # 9-char path
+
+
+def test_resolve_amazon_url_retries_http_error(monkeypatch) -> None:
+    import urllib.error
+    from unittest.mock import MagicMock, Mock
+    from app import links
+
+    url = "https://amzn.to/retry-503"
+    response = MagicMock()
+    response.__enter__.return_value.geturl.return_value = "https://www.amazon.eg/dp/B000000001"
+    request = Mock(side_effect=[urllib.error.HTTPError(url, 503, "Service Unavailable", None, None), response])
+    monkeypatch.setattr(links.urllib.request, "urlopen", request)
+    monkeypatch.setattr(links, "_RESOLVE_CACHE", {})
+    assert links.resolve_amazon_url(url) == "https://www.amazon.eg/dp/B000000001"
+    assert request.call_count == 2
+
+
 @pytest.mark.parametrize("query", [
     "pd_rd_i=B000000002", "asin=B000000002", "dib=B000000002",
     "asin=B000000001&asin=B000000002",
@@ -108,7 +131,6 @@ def test_temporary_short_link_failure_is_retried(monkeypatch):
     request = Mock(side_effect=[urllib.error.URLError("temporary"), response])
     monkeypatch.setattr(links.urllib.request, "urlopen", request)
     monkeypatch.setattr(links, "_RESOLVE_CACHE", {})
-    assert links.resolve_amazon_url(url) is None
     assert links.resolve_amazon_url(url) == "https://www.amazon.eg/dp/B000000001"
     assert request.call_count == 2
 
