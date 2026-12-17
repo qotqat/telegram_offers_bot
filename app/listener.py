@@ -23,7 +23,7 @@ from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
 from telethon.utils import get_inner_text, get_peer_id
 
 from . import db, filters
-from .amazon import fallback_by_title
+from .amazon import fallback_by_title, lookup_by_asin
 from .config import Config
 from .ingest import BuildFailure, build_offer, make_content_hash, pick_deal_url
 from .links import (
@@ -31,6 +31,7 @@ from .links import (
     is_amazon_link, post_urls,
     resolve_foreign_amazon_links,
 )
+from .media import CropSpec, ImageProcessError, process_image
 from .models import Offer
 from .products import ProductLookupError, fetch_product_title
 from .runtime import notify_error
@@ -119,18 +120,45 @@ def collect_urls(message) -> list[str]:
     return cleaned
 
 
+_IMAGE_DOCUMENT_MIMES = {
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+}
+_DEFAULT_MAX_RAW_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+def has_image_media(message) -> bool:
+    """True when the message carries a Telegram photo or an image document."""
+    if getattr(message, "photo", None):
+        return True
+    doc = getattr(message, "document", None)
+    if doc is not None:
+        mime = (getattr(doc, "mime_type", None) or "").strip().lower()
+        if mime in _IMAGE_DOCUMENT_MIMES:
+            return True
+    return False
+
+
 async def download_photo(
     client: TelegramClient,
     message,
     media_dir: Path,
     max_bytes: int,
     content_hash: str,
+    *,
+    crop: CropSpec = CropSpec(),
+    max_raw_bytes: int = _DEFAULT_MAX_RAW_IMAGE_BYTES,
 ) -> Optional[str]:
-    """Download the first/largest photo, capped by max_bytes. Never raises."""
+    """Download the message photo or image document, crop if configured, and cap by max_bytes."""
     file_info = getattr(message, "file", None)
     size = getattr(file_info, "size", None)
-    if size and size > max_bytes:
-        log.info("image skipped (%s bytes > limit %s)", size, max_bytes)
+    if size is None:
+        size = getattr(getattr(message, "document", None), "size", None)
+    raw_limit = max(max_bytes, max_raw_bytes)
+    if size and size > raw_limit:
+        log.info("image skipped (%s bytes > raw limit %s)", size, raw_limit)
         return None
 
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -138,20 +166,32 @@ async def download_photo(
     if path.exists():
         return str(path)
 
+    tmp_download = media_dir / f"{content_hash}.download"
     try:
-        result = await client.download_media(message, file=str(path))
+        result = await client.download_media(message, file=str(tmp_download))
     except Exception as exc:  # noqa: BLE001 - media is best-effort
         log.warning("image download failed: %s", exc)
+        tmp_download.unlink(missing_ok=True)
         return None
     if not result:
+        tmp_download.unlink(missing_ok=True)
         return None
 
+    downloaded = Path(result)
     try:
-        if path.stat().st_size > max_bytes:
-            path.unlink(missing_ok=True)
-            log.info("image skipped after download (larger than %s bytes)", max_bytes)
+        if downloaded.stat().st_size > raw_limit:
+            downloaded.unlink(missing_ok=True)
+            log.info("image skipped after download (larger than %s bytes)", raw_limit)
             return None
+        await asyncio.to_thread(process_image, downloaded, max_bytes=max_bytes, crop=crop)
+        if downloaded != path:
+            downloaded.replace(path)
+    except ImageProcessError as exc:
+        downloaded.unlink(missing_ok=True)
+        log.warning("image processing failed: %s", exc)
+        return None
     except OSError:  # pragma: no cover - filesystem edge
+        downloaded.unlink(missing_ok=True)
         return None
     return str(path)
 
@@ -199,7 +239,8 @@ async def _candidate_for_url(
     )
     candidate: Optional[Offer] = None
 
-    if rewritten and extract_asin(rewritten):
+    asin = extract_asin(rewritten) if rewritten else None
+    if rewritten and asin:
         try:
             candidate = await asyncio.to_thread(
                 build_offer, text, [url], source_channel="", source_msg_id=None
@@ -208,23 +249,34 @@ async def _candidate_for_url(
             candidate = None
         if candidate is not None and candidate.discount_pct:
             candidate.link = rewritten
-            # If Amazon API can provide the product image, use it when missing.
-            if not candidate.image_url:
+            looked_up = await asyncio.to_thread(lookup_by_asin, asin, config)
+            if looked_up is not None:
+                candidate.title = looked_up.title
+                if not candidate.image_url and looked_up.image_url:
+                    candidate.image_url = looked_up.image_url
+            elif not candidate.image_url:
                 fallback = await asyncio.to_thread(fallback_by_title, text, config)
                 if (
                     fallback is not None
-                    and extract_asin(fallback.link) == extract_asin(rewritten)
+                    and extract_asin(fallback.link) == asin
                     and fallback.image_url
                 ):
+                    candidate.title = fallback.title
                     candidate.image_url = fallback.image_url
             return candidate
-        # No discount parsed from source text: only accept via Amazon search if
-        # the same ASIN is found with a discount and an image.
+        # No discount parsed from source text: look up by ASIN first, then search fallback.
         if rewritten and is_amazon_link(url):
+            looked_up = await asyncio.to_thread(lookup_by_asin, asin, config)
+            if (
+                looked_up is not None
+                and looked_up.discount_pct
+                and looked_up.image_url
+            ):
+                return looked_up
             fallback = await asyncio.to_thread(fallback_by_title, text, config)
             if (
                 fallback is not None
-                and extract_asin(fallback.link) == extract_asin(rewritten)
+                and extract_asin(fallback.link) == asin
                 and fallback.discount_pct
                 and fallback.image_url
             ):
@@ -342,7 +394,16 @@ async def _process_message(
             if rewritten and extract_asin(rewritten):
                 product_url = f"https://{config.amazon_marketplace}/dp/{extract_asin(rewritten)}"
                 try:
-                    product_title = await asyncio.to_thread(title_fetcher or fetch_product_title, product_url)
+                    if title_fetcher is not None:
+                        product_title = await asyncio.to_thread(title_fetcher, product_url)
+                    elif config.amazon_language:
+                        product_title = await asyncio.to_thread(
+                            fetch_product_title,
+                            product_url,
+                            language=config.amazon_language,
+                        )
+                    else:
+                        product_title = await asyncio.to_thread(fetch_product_title, product_url)
                     if not isinstance(product_title, str) or not product_title.strip():
                         raise ProductLookupError("Amazon returned an empty product title")
                     product_title = " ".join(product_title.split())
@@ -369,9 +430,15 @@ async def _process_message(
     decision = filters.evaluate_offer(conn, offer, config)
 
     # Only accepted offers need media; rejected rows are stored text-only.
-    if decision.accepted and getattr(message, "photo", None):
+    if decision.accepted and has_image_media(message):
+        crop = CropSpec.from_tuple(config.crop_for_source(channel_label))
         image_path = await download_photo(
-            client, message, config.media_dir, config.max_image_bytes, offer.content_hash
+            client,
+            message,
+            config.media_dir,
+            config.max_image_bytes,
+            offer.content_hash,
+            crop=crop,
         )
         if image_path:
             offer.image_path = image_path

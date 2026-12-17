@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Optional
@@ -13,6 +14,8 @@ CHANNEL_MODE_ALL = "all"
 CHANNEL_MODE_ROUTE = "route"
 
 VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+_LANGUAGE_RE = re.compile(r"^[a-z]{2}(?:_[A-Z]{2})?$")
+_CROP_SIDES = ("top", "bottom", "left", "right")
 
 # Creators API OAuth hosts. The credential version is printed on the
 # credential CSV downloaded from Associates Central.
@@ -97,6 +100,61 @@ def _parse_float(
     return value
 
 
+def _normalize_crop_channel(raw: str) -> str:
+    cleaned = raw.strip().lstrip("@").lower()
+    return f"@{cleaned}" if cleaned else ""
+
+
+def _parse_crop_rules(
+    raw: Optional[str], *, errors: list[str]
+) -> dict[str, tuple[float, float, float, float]]:
+    rules: dict[str, tuple[float, float, float, float]] = {}
+    for entry in _split_csv(raw):
+        channel_raw, sep, spec = entry.partition(":")
+        channel = _normalize_crop_channel(channel_raw)
+        if not sep or not channel or not spec.strip():
+            errors.append(
+                f"IMAGE_CROP_RULES entry {entry!r} must look like '@channel:bottom=10'"
+            )
+            continue
+        sides: dict[str, float] = {side: 0.0 for side in _CROP_SIDES}
+        valid_entry = True
+        for part in spec.split("+"):
+            side_raw, eq, pct_raw = part.partition("=")
+            side = side_raw.strip().lower()
+            if not eq or side not in _CROP_SIDES:
+                errors.append(
+                    f"IMAGE_CROP_RULES entry {entry!r} has invalid side {side_raw!r} "
+                    f"(expected top, bottom, left, or right)"
+                )
+                valid_entry = False
+                break
+            try:
+                pct = float(pct_raw.strip())
+            except ValueError:
+                errors.append(
+                    f"IMAGE_CROP_RULES entry {entry!r} has invalid percentage {pct_raw!r}"
+                )
+                valid_entry = False
+                break
+            if pct < 0.0 or pct > 40.0:
+                errors.append(
+                    f"IMAGE_CROP_RULES entry {entry!r} percentage for {side} must be between 0 and 40"
+                )
+                valid_entry = False
+                break
+            sides[side] = pct
+        if not valid_entry:
+            continue
+        if sides["top"] + sides["bottom"] >= 80.0 or sides["left"] + sides["right"] >= 80.0:
+            errors.append(
+                f"IMAGE_CROP_RULES entry {entry!r} crops too much of the image (opposite sides must sum to < 80%)"
+            )
+            continue
+        rules[channel] = (sides["top"], sides["bottom"], sides["left"], sides["right"])
+    return rules
+
+
 @dataclass(slots=True)
 class Config:
     # Telegram user account (Telethon listener)
@@ -123,6 +181,13 @@ class Config:
     catchup_delay_seconds: float = 1.0
     media_dir: Path = Path("data/media")
     max_image_bytes: int = 1024 * 1024
+    image_crop_top_pct: float = 0.0
+    image_crop_bottom_pct: float = 0.0
+    image_crop_left_pct: float = 0.0
+    image_crop_right_pct: float = 0.0
+    image_crop_rules: dict[str, tuple[float, float, float, float]] = field(
+        default_factory=dict
+    )
 
     # Filters / queue
     min_discount_pct: float = 20.0
@@ -147,6 +212,7 @@ class Config:
     amazon_associate_tag: Optional[str] = None
     amazon_tag_confirmed: bool = False
     amazon_marketplace: str = "www.amazon.com"
+    amazon_language: Optional[str] = None
     amazon_keywords: list[str] = field(default_factory=list)
     amazon_item_count: int = 10
     amazon_min_discount_pct: float = 20.0
@@ -243,6 +309,43 @@ class Config:
             errors=errors,
             minimum=10 * 1024,
         )
+        crop_top = _parse_float(
+            get("IMAGE_CROP_TOP_PCT"),
+            name="IMAGE_CROP_TOP_PCT",
+            default=0.0,
+            errors=errors,
+            minimum=0.0,
+            maximum=40.0,
+        )
+        crop_bottom = _parse_float(
+            get("IMAGE_CROP_BOTTOM_PCT"),
+            name="IMAGE_CROP_BOTTOM_PCT",
+            default=0.0,
+            errors=errors,
+            minimum=0.0,
+            maximum=40.0,
+        )
+        crop_left = _parse_float(
+            get("IMAGE_CROP_LEFT_PCT"),
+            name="IMAGE_CROP_LEFT_PCT",
+            default=0.0,
+            errors=errors,
+            minimum=0.0,
+            maximum=40.0,
+        )
+        crop_right = _parse_float(
+            get("IMAGE_CROP_RIGHT_PCT"),
+            name="IMAGE_CROP_RIGHT_PCT",
+            default=0.0,
+            errors=errors,
+            minimum=0.0,
+            maximum=40.0,
+        )
+        if crop_top + crop_bottom >= 80.0:
+            errors.append("IMAGE_CROP_TOP_PCT + IMAGE_CROP_BOTTOM_PCT must be < 80")
+        if crop_left + crop_right >= 80.0:
+            errors.append("IMAGE_CROP_LEFT_PCT + IMAGE_CROP_RIGHT_PCT must be < 80")
+        crop_rules = _parse_crop_rules(get("IMAGE_CROP_RULES"), errors=errors)
 
         if channel_mode == CHANNEL_MODE_ROUTE:
             if not route_rules:
@@ -342,6 +445,12 @@ class Config:
             .removeprefix("http://")
             .rstrip("/")
         )
+        amazon_language = get("AMAZON_LANGUAGE")
+        if amazon_language is not None and not _LANGUAGE_RE.fullmatch(amazon_language):
+            errors.append(
+                "AMAZON_LANGUAGE must be a locale code like 'ar_AE' or 'en_AE', "
+                f"got {amazon_language!r}"
+            )
         amazon_keywords: list[str] = []
         for keyword in _split_csv(get("AMAZON_KEYWORDS")):
             if keyword.lower() not in {item.lower() for item in amazon_keywords}:
@@ -419,6 +528,11 @@ class Config:
             catchup_delay_seconds=catchup_delay,
             media_dir=Path(get("MEDIA_DIR") or "data/media"),
             max_image_bytes=max_image_bytes or 1024 * 1024,
+            image_crop_top_pct=crop_top,
+            image_crop_bottom_pct=crop_bottom,
+            image_crop_left_pct=crop_left,
+            image_crop_right_pct=crop_right,
+            image_crop_rules=crop_rules,
             min_discount_pct=min_discount,
             exclude_keywords=exclude_keywords,
             post_interval_seconds=post_interval or 360,
@@ -439,6 +553,7 @@ class Config:
                 get("AMAZON_TAG_CONFIRMED"), name="AMAZON_TAG_CONFIRMED", errors=errors,
             ),
             amazon_marketplace=amazon_marketplace,
+            amazon_language=amazon_language,
             amazon_keywords=amazon_keywords,
             amazon_item_count=amazon_item_count or 10,
             amazon_min_discount_pct=amazon_min_discount,
@@ -550,6 +665,18 @@ class Config:
         self.require_affiliate()
 
     # ------------------------------------------------------------ helpers
+    def crop_for_source(self, channel_label: str) -> tuple[float, float, float, float]:
+        """Return (top, bottom, left, right) crop percentages for a source channel."""
+        key = _normalize_crop_channel(channel_label)
+        if key and key in self.image_crop_rules:
+            return self.image_crop_rules[key]
+        return (
+            self.image_crop_top_pct,
+            self.image_crop_bottom_pct,
+            self.image_crop_left_pct,
+            self.image_crop_right_pct,
+        )
+
     @property
     def amazon_ready(self) -> bool:
         return bool(

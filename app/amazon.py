@@ -21,11 +21,11 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Optional
+from typing import Callable, Iterable, Mapping, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from . import db, filters
-from .config import AMAZON_CREDENTIAL_VERSIONS, Config
+from .config import AMAZON_CREDENTIAL_VERSIONS, Config, ConfigError
 from .ingest import BuildFailure, extract_title, make_content_hash
 from .models import SOURCE_AMAZON, Offer
 from .runtime import notify_error
@@ -116,6 +116,7 @@ class CreatorsClient:
         *,
         marketplace: str = "www.amazon.com",
         credential_version: str = "3.1",
+        languages_of_preference: Iterable[str] = (),
         timeout: float = 30.0,
         transport: Optional[Transport] = None,
     ) -> None:
@@ -129,6 +130,9 @@ class CreatorsClient:
         self.partner_tag = partner_tag
         self.marketplace = marketplace
         self.credential_version = credential_version
+        self.languages_of_preference = tuple(
+            lang.strip() for lang in languages_of_preference if lang and lang.strip()
+        )
         self.timeout = timeout
         self.token_url = AMAZON_CREDENTIAL_VERSIONS[credential_version]
         self._access_token: Optional[str] = None
@@ -235,6 +239,8 @@ class CreatorsClient:
             )
         if search_index:
             payload["searchIndex"] = search_index
+        if self.languages_of_preference:
+            payload["languagesOfPreference"] = list(self.languages_of_preference)
 
         data = self._catalog(SEARCH_PATH, payload)
         for error in data.get("errors") or []:
@@ -245,13 +251,15 @@ class CreatorsClient:
 
     def get_items(self, asins: list[str]) -> list[dict]:
         """Look up specific ASINs (max 10); used for manual checks."""
-        payload = {
+        payload: dict[str, object] = {
             "itemIds": [asin for asin in asins if asin][:10],
             "itemIdType": "ASIN",
             "partnerTag": self.partner_tag,
             "marketplace": self.marketplace,
             "resources": list(_RESOURCES),
         }
+        if self.languages_of_preference:
+            payload["languagesOfPreference"] = list(self.languages_of_preference)
         data = self._catalog(GET_ITEMS_PATH, payload)
         for error in data.get("errors") or []:
             log.warning("amazon item warning: %s", error)
@@ -262,12 +270,14 @@ class CreatorsClient:
 
 def client_from_config(config: Config) -> CreatorsClient:
     config.require_amazon()
+    languages = (config.amazon_language,) if config.amazon_language else ()
     return CreatorsClient(
         config.amazon_credential_id or "",
         config.amazon_credential_secret or "",
         config.amazon_associate_tag or "",
         marketplace=config.amazon_marketplace,
         credential_version=config.amazon_credential_version,
+        languages_of_preference=languages,
     )
 
 
@@ -413,6 +423,54 @@ def item_to_offer(
     )
 
 
+def _has_creators_credentials(config: Config) -> bool:
+    return bool(
+        config.amazon_credential_id
+        and config.amazon_credential_secret
+        and config.amazon_associate_tag
+    )
+
+
+def lookup_by_asin(
+    asin: str,
+    config: Config,
+    *,
+    client: Optional[CreatorsClient] = None,
+) -> Optional[Offer]:
+    """Fetch localized product details for an exact ASIN via Creators API GetItems."""
+    normalized = (asin or "").strip().upper()
+    if not normalized:
+        return None
+    if client is None and not _has_creators_credentials(config):
+        return None
+    try:
+        c = client or client_from_config(config)
+    except (AmazonError, ConfigError) as exc:
+        log.warning("amazon asin lookup %s: could not create client: %s", normalized, exc)
+        return None
+    try:
+        items = c.get_items([normalized])
+    except AmazonError as exc:
+        log.warning("amazon asin lookup %s failed: %s", normalized, exc)
+        return None
+
+    ordered = sorted(
+        items,
+        key=lambda item: str(item.get("asin") or "").strip().upper() != normalized,
+    )
+    for item in ordered:
+        try:
+            return item_to_offer(
+                item,
+                partner_tag=config.amazon_associate_tag or "",
+                marketplace=config.amazon_marketplace,
+                min_discount_pct=0,
+            )
+        except SkipItem:
+            continue
+    return None
+
+
 def fallback_by_title(
     text: str,
     config: Config,
@@ -432,9 +490,11 @@ def fallback_by_title(
         return None
     if not title:
         return None
+    if client is None and not _has_creators_credentials(config):
+        return None
     try:
         c = client or client_from_config(config)
-    except AmazonError as exc:
+    except (AmazonError, ConfigError) as exc:
         log.warning("amazon title fallback: could not create client: %s", exc)
         return None
     try:
@@ -632,6 +692,7 @@ __all__ = [
     "collect_offers",
     "fallback_by_title",
     "item_to_offer",
+    "lookup_by_asin",
     "poll",
     "run_forever",
 ]

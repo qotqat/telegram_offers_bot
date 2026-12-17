@@ -341,3 +341,35 @@ def test_affiliate_marketplace_is_validated_even_when_api_disabled(host):
     config = Config.load(env=base_env(AMAZON_MARKETPLACE=host, AMAZON_ENABLED="0"))
     with pytest.raises(ConfigError, match="AMAZON_MARKETPLACE"):
         config.require_affiliate()
+
+
+def test_amazon_language_and_image_crop_settings() -> None:
+    cfg = Config.load(
+        env=base_env(
+            AMAZON_LANGUAGE="ar_AE",
+            IMAGE_CROP_BOTTOM_PCT="10",
+            IMAGE_CROP_TOP_PCT="2",
+            IMAGE_CROP_RULES="@deals_me:bottom=12+left=5,Sal7lyEgypt:bottom=0",
+        )
+    )
+    assert cfg.amazon_language == "ar_AE"
+    assert cfg.crop_for_source("@OtherChan") == (2.0, 10.0, 0.0, 0.0)
+    assert cfg.crop_for_source("@DEALS_ME") == (0.0, 12.0, 5.0, 0.0)
+    assert cfg.crop_for_source("@sal7lyegypt") == (0.0, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "overrides,pattern",
+    [
+        ({"AMAZON_LANGUAGE": "ar-EG"}, "AMAZON_LANGUAGE"),
+        ({"IMAGE_CROP_BOTTOM_PCT": "45"}, "IMAGE_CROP_BOTTOM_PCT"),
+        ({"IMAGE_CROP_TOP_PCT": "40", "IMAGE_CROP_BOTTOM_PCT": "40"}, "IMAGE_CROP_TOP_PCT"),
+        ({"IMAGE_CROP_RULES": "@deals_me"}, "IMAGE_CROP_RULES"),
+        ({"IMAGE_CROP_RULES": "@deals_me:center=10"}, "IMAGE_CROP_RULES"),
+        ({"IMAGE_CROP_RULES": "@deals_me:bottom=50"}, "IMAGE_CROP_RULES"),
+        ({"IMAGE_CROP_RULES": "@deals_me:top=40+bottom=40"}, "IMAGE_CROP_RULES"),
+    ],
+)
+def test_invalid_language_or_crop_settings_raise(overrides, pattern) -> None:
+    with pytest.raises(ConfigError, match=pattern):
+        Config.load(env=base_env(**overrides))

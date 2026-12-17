@@ -496,3 +496,15 @@ def test_failures_are_not_cached(http):
         fetch_product_title(URL)
     assert fetch_product_title(URL) == "Actual product"
     assert len(http.calls) == 2
+
+
+def test_arabic_language_requests_ar_path_and_accept_language_header(http):
+    arabic_url = f"https://www.amazon.eg/-/ar/dp/{ASIN}"
+    arabic_html = '<html><span id="productTitle">جهاز تعقيم بالبخار للميكروويف</span></html>'
+    http.responses.append(FakeResponse(arabic_html, url=arabic_url))
+
+    title = fetch_product_title(URL, language="ar_AE")
+    assert title == "جهاز تعقيم بالبخار للميكروويف"
+    request, _ = http.calls[0]
+    assert request.full_url == arabic_url
+    assert request.get_header("Accept-language") == "ar-EG,ar;q=0.9"

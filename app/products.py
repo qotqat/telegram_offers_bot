@@ -28,7 +28,17 @@ class ProductLookupError(Exception):
     """An invalid URL, rejected response, or unavailable product title."""
 
 
-def _product_url(url: str, storefront: str | None = None, asin: str | None = None):
+def _is_arabic_language(language: str | None) -> bool:
+    return bool(language and language.strip().lower().startswith("ar"))
+
+
+def _product_url(
+    url: str,
+    storefront: str | None = None,
+    asin: str | None = None,
+    *,
+    language: str | None = None,
+):
     if not isinstance(url, str) or any(ord(c) <= 32 or c == "\\" for c in url):
         raise ProductLookupError("Invalid Amazon product URL")
     try:
@@ -62,7 +72,8 @@ def _product_url(url: str, storefront: str | None = None, asin: str | None = Non
         raise ProductLookupError("Response or redirect changed the Amazon storefront")
     if asin is not None and product_asin != asin:
         raise ProductLookupError("Response or redirect changed the product ASIN")
-    return f"https://www.{host}/dp/{product_asin}", host, product_asin
+    prefix = "/-/ar" if _is_arabic_language(language) else ""
+    return f"https://www.{host}{prefix}/dp/{product_asin}", host, product_asin
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -181,7 +192,12 @@ class _TitleParser(HTMLParser):
         return self.titles[0]
 
 
-def fetch_product_title(url: str, *, timeout: float = 10.0) -> str:
+def fetch_product_title(
+    url: str,
+    *,
+    timeout: float = 10.0,
+    language: str | None = None,
+) -> str:
     """Return the productTitle span, never a copied headline or HTML-title fallback.
 
     Accept only resolved storefront product URLs (not short links). The first
@@ -195,16 +211,19 @@ def fetch_product_title(url: str, *, timeout: float = 10.0) -> str:
         raise ProductLookupError("Timeout must be a positive finite number")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ProductLookupError("Timeout must be a positive finite number")
-    current, storefront, asin = _product_url(url)
+    current, storefront, asin = _product_url(url, language=language)
     deadline = time.monotonic() + timeout
     opener = urllib.request.build_opener(_NoRedirect())
     try:
         for redirects in range(_MAX_REDIRECTS + 1):
-            request = urllib.request.Request(current, headers={
+            headers = {
                 "User-Agent": "TelegramOffersBot/1.0 (product title lookup)",
                 "Accept": "text/html,application/xhtml+xml",
                 "Accept-Encoding": "identity",
-            })
+            }
+            if _is_arabic_language(language):
+                headers["Accept-Language"] = "ar-EG,ar;q=0.9"
+            request = urllib.request.Request(current, headers=headers)
             try:
                 response = opener.open(request, timeout=_remaining(deadline))
             except urllib.error.HTTPError as exc:

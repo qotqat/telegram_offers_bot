@@ -491,3 +491,61 @@ def test_collect_offers_pauses_between_keywords(tmp_path) -> None:
 
     assert result.searches == 3
     assert sleeps == [1.5, 1.5]
+
+
+def test_creators_client_sends_languages_of_preference_when_configured(tmp_path) -> None:
+    transport = FakeTransport([token_ok(), search_ok([]), (200, json.dumps({"itemResults": {"items": []}}).encode())])
+    client = CreatorsClient(
+        "cred-id",
+        "cred-secret",
+        "tag-20",
+        marketplace="www.amazon.eg",
+        languages_of_preference=("ar_AE",),
+        transport=transport,
+    )
+    client.search_items("سماعات")
+    client.get_items(["B000TEST01"])
+
+    assert transport.calls[1]["payload"]["languagesOfPreference"] == ["ar_AE"]
+    assert transport.calls[2]["payload"]["languagesOfPreference"] == ["ar_AE"]
+
+    # Without languages_of_preference, the field is omitted.
+    plain_transport = FakeTransport([token_ok(), search_ok([])])
+    plain_client = CreatorsClient("cred-id", "cred-secret", "tag-20", transport=plain_transport)
+    plain_client.search_items("headphones")
+    assert "languagesOfPreference" not in plain_transport.calls[1]["payload"]
+
+
+def test_client_from_config_passes_amazon_language(tmp_path) -> None:
+    config = make_config(tmp_path, amazon_marketplace="www.amazon.eg", amazon_language="ar_AE")
+    client = amazon.client_from_config(config)
+    assert client.languages_of_preference == ("ar_AE",)
+
+
+def test_lookup_by_asin_returns_localized_offer_and_handles_missing_creds(tmp_path) -> None:
+    arabic_item = make_item(
+        asin="B003P9WSVC",
+        itemInfo={"title": {"displayValue": "فيليبس افينت جهاز تعقيم بالبخار للميكروويف"}},
+    )
+    get_items_ok = (200, json.dumps({"itemResults": {"items": [arabic_item]}}).encode())
+    transport = FakeTransport([token_ok(), get_items_ok])
+    client = CreatorsClient(
+        "cred-id",
+        "cred-secret",
+        "tag-20",
+        marketplace="www.amazon.eg",
+        languages_of_preference=("ar_AE",),
+        transport=transport,
+    )
+    config = make_config(tmp_path, amazon_marketplace="www.amazon.eg", amazon_language="ar_AE")
+
+    offer = amazon.lookup_by_asin("b003p9wsvc", config, client=client)
+    assert offer is not None
+    assert offer.title == "فيليبس افينت جهاز تعقيم بالبخار للميكروويف"
+    assert offer.link == "https://www.amazon.com/dp/B000TEST01?linkCode=ogi&tag=tag-20"
+    assert transport.calls[1]["payload"]["itemIds"] == ["B003P9WSVC"]
+    assert transport.calls[1]["payload"]["languagesOfPreference"] == ["ar_AE"]
+
+    # Missing credentials return None cleanly without calling the network.
+    no_creds = make_config(tmp_path, amazon_credential_id=None, amazon_credential_secret=None)
+    assert amazon.lookup_by_asin("B003P9WSVC", no_creds) is None

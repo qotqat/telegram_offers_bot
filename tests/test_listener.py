@@ -23,6 +23,7 @@ def fake_message(
     entities: tuple = (),
     markup=None,
     photo=None,
+    document=None,
     file_size=None,
     media=None,
 ):
@@ -31,6 +32,7 @@ def fake_message(
         message=text,
         reply_markup=markup,
         photo=photo,
+        document=document,
         media=media,
         file=SimpleNamespace(size=file_size) if file_size is not None else None,
         get_entities_text=lambda: list(entities),
@@ -192,7 +194,7 @@ def test_process_message_skips_oversized_photo(conn, config) -> None:
         msg_id=3,
         text="Deal\nPrice: $10\nhttps://shop.example.com/x",
         photo=True,
-        file_size=config.max_image_bytes + 1,
+        file_size=listener._DEFAULT_MAX_RAW_IMAGE_BYTES + 1,
     )
     client = FakeClient()
 
@@ -533,3 +535,89 @@ def test_process_message_skips_when_title_fallback_has_no_discount(
 
     assert offer_id is None
     assert conn.execute("SELECT COUNT(*) FROM offers").fetchone()[0] == 0
+
+
+def test_process_message_downloads_image_document_crops_watermark_and_compresses(
+    conn, tmp_path
+) -> None:
+    import io
+    import os
+    from PIL import Image, ImageDraw
+
+    # Build a noisy PNG > max_image_bytes with a red bottom watermark strip.
+    width, height = 900, 700
+    img = Image.frombytes("RGB", (width, height), os.urandom(width * height * 3))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((0, int(height * 0.9), width, height), fill=(220, 20, 20))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    cfg = Config(
+        media_dir=tmp_path / "media",
+        max_image_bytes=120_000,
+        require_amazon_link=False,
+        image_crop_rules={"@deals_me": (0.0, 10.0, 0.0, 0.0)},
+    )
+    assert len(png_bytes) > cfg.max_image_bytes
+
+    message = fake_message(
+        msg_id=410,
+        text="🔥 Air Fryer 5.8QT\nPrice: $49.99 was $79.99\nhttps://shop.example.com/p/1",
+        photo=None,
+        document=SimpleNamespace(mime_type="image/png", size=len(png_bytes)),
+    )
+    client = FakeClient(payload=png_bytes)
+
+    offer_id = asyncio.run(
+        process_message(client, message, "@deals_me", conn=conn, config=cfg)
+    )
+
+    assert offer_id is not None
+    assert client.downloads == 1
+    stored = db.get_offer(conn, offer_id)
+    assert stored is not None and stored.image_path is not None
+    out_path = Path(stored.image_path)
+    assert out_path.is_file()
+    assert out_path.stat().st_size <= cfg.max_image_bytes
+    with Image.open(out_path) as out:
+        assert out.format == "JPEG"
+        # Original 900x700 cropped bottom 10% -> 900x630 (10:7 aspect ratio),
+        # then downscaled proportionally if needed to fit under max_image_bytes.
+        assert out.size[0] <= 900 and out.size[1] <= 630
+        assert out.size[0] / out.size[1] == pytest.approx(900 / 630, rel=0.01)
+
+
+def test_amazon_link_uses_arabic_asin_lookup_title_when_available(
+    conn, amazon_config, monkeypatch
+) -> None:
+    arabic_offer = Offer(
+        title="فيليبس افينت جهاز تعقيم بالبخار للميكروويف",
+        link="https://www.amazon.eg/dp/B003P9WSVC?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="asin-lookup-hash",
+        price=1089.0,
+        discount_pct=62.0,
+        currency="EGP",
+        image_url="https://m.media-amazon.com/images/I/example.jpg",
+    )
+    monkeypatch.setattr(listener, "lookup_by_asin", lambda *a, **k: arabic_offer)
+    message = fake_message(
+        msg_id=411,
+        text=(
+            "عرض على Philips Avent جهاز تعقيم الببرونات بـ 1089 جنيه\n"
+            "62% off\n"
+            "https://www.amazon.eg/dp/B003P9WSVC?tag=their-21"
+        ),
+    )
+
+    offer_id = asyncio.run(
+        process_message(FakeClient(), message, "@deals_me", conn=conn, config=amazon_config)
+    )
+
+    assert offer_id is not None
+    stored = db.get_offer(conn, offer_id)
+    assert stored is not None
+    assert stored.title == "فيليبس افينت جهاز تعقيم بالبخار للميكروويف"
+    assert stored.image_url == "https://m.media-amazon.com/images/I/example.jpg"
+    assert stored.link == "https://www.amazon.eg/dp/B003P9WSVC?tag=ours-21"
