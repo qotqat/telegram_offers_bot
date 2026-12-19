@@ -817,3 +817,96 @@ def test_non_amazon_only_post_is_ignored_without_fallback_search(
     )
     assert offer_id is None
     assert called is False
+
+
+def test_yo_ayman_shortener_multilink_keeps_all_products_and_does_not_cooldown_host(
+    conn, amazon_config, monkeypatch
+) -> None:
+    from app.products import ProductLookupError
+
+    listener._foreign_domain_failures.clear()
+
+    redirect_map = {
+        "https://a.y-ay.com/rrMnP7": "https://www.amazon.eg/dp/B000000001?tag=their-21",
+        "https://a.y-ay.com/qapy6X": "https://www.amazon.eg/dp/B000000002?tag=their-21",
+        "https://a.y-ay.com/LiBYKw": "https://www.amazon.eg/dp/B000000003?tag=their-21",
+        # Non-product promo link on the same shortener domain:
+        "https://a.y-ay.com/3dgrV5": "https://www.amazon.eg/promotion/psp/A123",
+    }
+
+    # Only item 1 comes back from Creators API; item 2 comes from HTML; item 3 falls back to source text.
+    api_item1 = Offer(
+        title="هاند ووش فريدا 2 لتر",
+        link="https://www.amazon.eg/dp/B000000001?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="api-ay-1",
+        price=124.0,
+        discount_pct=25.0,
+        currency="EGP",
+    )
+    monkeypatch.setattr(listener, "lookup_by_asins", lambda asins, cfg: {"B000000001": api_item1})
+
+    def fake_html(url, **kwargs):
+        if "B000000002" in url:
+            return "منعم ومعطر ملابس نسيم الربيع 4 لتر"
+        raise ProductLookupError("503")
+
+    monkeypatch.setattr(listener, "fetch_product_title", fake_html)
+
+    text = (
+        "هاند ووش برائحة جوز الهند 2 لتر من Frida ب 124 جنيه\n"
+        "لينك الشراء: https://a.y-ay.com/rrMnP7\n\n"
+        "- منعم ومعطر ملابس نسيم الربيع 4 لتر من Frida ب 155 جنيه\n"
+        "لينك الشراء: https://a.y-ay.com/qapy6X\n\n"
+        "- منعم ومعطر ملابس جاردينيا 2 لتر من Frida ب 87 جنيه\n"
+        "لينك الشراء: https://a.y-ay.com/LiBYKw\n\n"
+        "» خصم 15% عند شراء قطعتين: https://a.y-ay.com/3dgrV5"
+    )
+    msg1 = fake_message(msg_id=901, text=text, photo=True, file_size=1024)
+    client = FakeClient()
+
+    offer_id = asyncio.run(
+        process_message(
+            client,
+            msg1,
+            "@Yo_Ayman",
+            conn=conn,
+            config=amazon_config,
+            resolver=redirect_map.get,
+        )
+    )
+    assert offer_id is not None
+    assert client.downloads == 1
+    assert "a.y-ay.com" not in listener._foreign_domain_failures
+
+    stored = db.get_offer(conn, offer_id)
+    assert stored is not None
+    assert stored.post_text is not None
+    assert "هاند ووش فريدا 2 لتر\nلينك الشراء: https://www.amazon.eg/dp/B000000001?tag=ours-21" in stored.post_text
+    assert "منعم ومعطر ملابس نسيم الربيع 4 لتر\nلينك الشراء: https://www.amazon.eg/dp/B000000002?tag=ours-21" in stored.post_text
+    assert "منعم ومعطر ملابس جاردينيا 2 لتر من Frida ب 87 جنيه\nلينك الشراء: https://www.amazon.eg/dp/B000000003?tag=ours-21" in stored.post_text
+    assert "a.y-ay.com" not in stored.post_text
+    assert "promotion" not in stored.post_text
+
+    # A second post seconds later on the same shortener must still resolve.
+    second_redirect = {"https://a.y-ay.com/next1": "https://www.amazon.eg/dp/B000000004?tag=their-21"}
+    api_item4 = Offer(
+        title="المنتج الرابع",
+        link="https://www.amazon.eg/dp/B000000004?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="api-ay-4",
+        price=99.0,
+        currency="EGP",
+    )
+    monkeypatch.setattr(listener, "lookup_by_asin", lambda asin, cfg: api_item4)
+    msg2 = fake_message(msg_id=902, text="منتج جديد\nhttps://a.y-ay.com/next1")
+    assert asyncio.run(
+        process_message(
+            FakeClient(),
+            msg2,
+            "@Yo_Ayman",
+            conn=conn,
+            config=amazon_config,
+            resolver=second_redirect.get,
+        )
+    ) is not None

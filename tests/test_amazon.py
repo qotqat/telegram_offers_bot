@@ -606,3 +606,35 @@ def test_lookup_by_asins_batches_multiple_items_in_one_request(tmp_path) -> None
     assert len(transport.calls) == 2
     assert transport.calls[1]["payload"]["itemIds"] == ["B000000001", "B000000002"]
     assert transport.calls[1]["payload"]["languagesOfPreference"] == ["ar_AE"]
+
+
+def test_lookup_by_asins_keeps_arabic_title_without_priced_listing(tmp_path) -> None:
+    no_buybox_item = {
+        "asin": "B08WJJG76M",
+        "detailPageURL": "https://www.amazon.eg/dp/B08WJJG76M?linkCode=osi&th=1",
+        "itemInfo": {"title": {"displayValue": "سائل تنظيف الأطباق برائحة الليمون 2 لتر"}},
+        "offersV2": {"listings": []},
+        "images": {"primary": {"large": {"url": "https://img.example/feba.jpg"}}},
+    }
+    get_items_ok = (200, json.dumps({"itemResults": {"items": [no_buybox_item]}}).encode())
+    transport = FakeTransport([token_ok(), get_items_ok])
+    client = CreatorsClient(
+        "cred-id",
+        "cred-secret",
+        "ours-21",
+        marketplace="www.amazon.eg",
+        languages_of_preference=("ar_AE",),
+        transport=transport,
+    )
+    config = make_config(
+        tmp_path,
+        amazon_marketplace="www.amazon.eg",
+        amazon_language="ar_AE",
+        amazon_associate_tag="ours-21",
+    )
+
+    found = amazon.lookup_by_asins(["B08WJJG76M"], config, client=client)
+    assert "B08WJJG76M" in found
+    assert found["B08WJJG76M"].title == "سائل تنظيف الأطباق برائحة الليمون 2 لتر"
+    assert found["B08WJJG76M"].link == "https://www.amazon.eg/dp/B08WJJG76M?tag=ours-21"
+    assert found["B08WJJG76M"].image_url == "https://img.example/feba.jpg"

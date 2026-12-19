@@ -112,7 +112,18 @@ _RESOLVE_RETRY_STATUSES = {404, 429, 500, 502, 503, 504}
 
 _MAX_REDIRECT_HOPS = 6
 _HTML_REDIRECT_BYTES = 64 * 1024
-_FOREIGN_LINK_LOOKUP_LIMIT = 5
+_FOREIGN_LINK_LOOKUP_LIMIT = 15
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Step through redirects manually so we stop as soon as Location is Amazon.
+        return None
+
+
+_REAL_URLOPEN = urllib.request.urlopen
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
 
 # Links that cannot be Amazon product redirects.
 _FOREIGN_SKIP_HOSTS = {
@@ -384,14 +395,43 @@ def resolve_amazon_url(url: str, *, timeout: float = _RESOLVE_TIMEOUT) -> Option
                 },
             )
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
+                open_url = (
+                    urllib.request.urlopen
+                    if urllib.request.urlopen is not _REAL_URLOPEN
+                    else _NO_REDIRECT_OPENER.open
+                )
+                with open_url(request, timeout=timeout) as response:
                     final = response.geturl()
                     body = (
                         b""
                         if is_amazon_link(final)
                         else response.read(_HTML_REDIRECT_BYTES)
                     )
-            except OSError as exc:  # URLError, HTTPError, TimeoutError, socket errors
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                location = exc.headers.get("Location") if exc.headers else None
+                err_url = exc.geturl() if hasattr(exc, "geturl") else None
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if status in _REDIRECT_STATUSES and location:
+                    target = urljoin(current, location.strip())
+                    if is_amazon_link(target) and not is_short_amazon_link(target):
+                        final = target
+                        break
+                    if _is_public_http_url(target) and target != current:
+                        current = target
+                        continue
+                if err_url and is_amazon_link(err_url) and not is_short_amazon_link(err_url):
+                    final = err_url
+                    break
+                log.warning("could not resolve link %s: %s", current, exc)
+                last_error = exc
+                final = None
+                if status in _RESOLVE_RETRY_STATUSES or status is None:
+                    break
+            except OSError as exc:  # URLError, TimeoutError, socket errors
                 status = getattr(exc, "code", None)
                 log.warning("could not resolve link %s: %s", current, exc)
                 last_error = exc

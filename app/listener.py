@@ -26,8 +26,8 @@ from . import db, filters
 from .amazon import fallback_by_title, lookup_by_asin, lookup_by_asins
 from .config import Config
 from .ingest import (
-    BuildFailure, build_offer, extract_title, make_content_hash,
-    parse_pricing, pick_deal_url,
+    BuildFailure, _clean_title_line, _truncate, build_offer, extract_title,
+    make_content_hash, parse_pricing, pick_deal_url,
 )
 from .links import (
     affiliate_link, clean_url, extract_asin,
@@ -319,6 +319,58 @@ async def select_offer_for_post(
     return None
 
 
+def _extract_title_for_url(
+    text: str, raw_url: str, all_urls: Iterable[str]
+) -> Optional[str]:
+    """Find the source description line immediately preceding ``raw_url``."""
+    lines = (text or "").splitlines()
+    if not lines:
+        return None
+    needles = [needle for needle in (raw_url, clean_url(raw_url)) if needle]
+    other_urls = [
+        u for u in all_urls if u and u not in needles
+    ]
+    match_idx: Optional[int] = None
+    for idx, line in enumerate(lines):
+        if any(needle in line for needle in needles):
+            match_idx = idx
+            break
+    if match_idx is None:
+        return None
+
+    def _strip_label_line(value: str) -> str:
+        cleaned = value.strip()
+        for url in needles:
+            cleaned = cleaned.replace(url, " ")
+        cleaned = _clean_title_line(cleaned)
+        lowered = cleaned.strip().rstrip(":：").strip().lower()
+        if lowered in {
+            "لينك الشراء", "رابط الشراء", "للشراء", "الشراء", "الرابط",
+            "buy", "buy link", "link", "url",
+        }:
+            return ""
+        return cleaned
+
+    same_line = _strip_label_line(lines[match_idx])
+    if len(same_line) >= 5 and not any(other in lines[match_idx] for other in other_urls):
+        return _truncate(same_line, 180)
+
+    checked = 0
+    for idx in range(match_idx - 1, -1, -1):
+        raw_line = lines[idx].strip()
+        if not raw_line:
+            continue
+        if any(other in raw_line for other in other_urls):
+            break
+        cleaned = _strip_label_line(raw_line)
+        checked += 1
+        if len(cleaned) >= 5:
+            return _truncate(cleaned, 180)
+        if checked >= 3:
+            break
+    return None
+
+
 async def _process_message(
     client: TelegramClient,
     message,
@@ -360,14 +412,17 @@ async def _process_message(
                 eligible_urls,
                 resolver=resolver,
             )
-            resolved_canonical = {
-                clean_url(value) for value in foreign_links.values() if clean_url(value)
+            resolved_originals = {
+                clean_url(key) for key in foreign_links.keys() if clean_url(key)
+            }
+            succeeded_hosts = {
+                _foreign_domain_host(key) for key in resolved_originals if key
             }
             for url in eligible_urls:
-                if is_amazon_link(url) or clean_url(url) in resolved_canonical:
+                if is_amazon_link(url) or clean_url(url) in resolved_originals:
                     continue
                 host = _foreign_domain_host(url)
-                if host:
+                if host and host not in succeeded_hosts:
                     _foreign_domain_failures[host] = (
                         time.monotonic() + FOREIGN_DOMAIN_COOLDOWN_SECONDS
                     )
@@ -378,7 +433,7 @@ async def _process_message(
         partner_tag = (
             config.amazon_associate_tag if config.amazon_link_mode == "affiliate" else ""
         )
-        resolved_items: list[tuple[str, str]] = []
+        resolved_items: list[tuple[str, str, str]] = []
         seen_asins_in_post: set[str] = set()
         for url in urls:
             if is_amazon_link(url):
@@ -404,7 +459,7 @@ async def _process_message(
             if asin in seen_asins_in_post:
                 continue
             seen_asins_in_post.add(asin)
-            resolved_items.append((asin, rewritten))
+            resolved_items.append((asin, rewritten, url))
 
         if not resolved_items:
             log.info("skip %s/%s: no Amazon product links", channel_label, msg_id)
@@ -414,8 +469,8 @@ async def _process_message(
             conn, hours=config.duplicate_cooldown_hours
         )
         fresh_items = [
-            (asin, link)
-            for asin, link in resolved_items
+            (asin, link, raw_url)
+            for asin, link, raw_url in resolved_items
             if asin not in seen_recently
         ]
         if not fresh_items:
@@ -434,11 +489,11 @@ async def _process_message(
             api_offers = {fresh_items[0][0]: single_api} if single_api is not None else {}
         else:
             api_offers = await asyncio.to_thread(
-                lookup_by_asins, [asin for asin, _ in fresh_items], config
+                lookup_by_asins, [asin for asin, _, _ in fresh_items], config
             )
 
         entries: list[tuple[str, str, Optional[Offer]]] = []
-        for asin, rewritten in fresh_items:
+        for asin, rewritten, raw_url in fresh_items:
             api_offer = api_offers.get(asin)
             item_title: Optional[str] = (
                 api_offer.title if api_offer is not None else None
@@ -465,6 +520,8 @@ async def _process_message(
                         "skip html title lookup %s/%s (%s): %s",
                         channel_label, msg_id, asin, exc,
                     )
+            if not item_title:
+                item_title = _extract_title_for_url(text, raw_url, urls)
             if not item_title and len(fresh_items) == 1:
                 try:
                     item_title = extract_title(text, urls)

@@ -363,3 +363,37 @@ def test_resolve_url_follows_meta_refresh(monkeypatch) -> None:
         "https://www.amazon.eg/dp/B0CH8DKDKN?tag=their-21"
     )
     assert request.call_count == 1
+
+
+def test_resolve_amazon_url_stops_at_amazon_redirect_without_fetching_amazon(monkeypatch) -> None:
+    import urllib.error
+    from email.message import Message
+    from app import links
+
+    seen_urls: list[str] = []
+
+    def fake_open(req, timeout=None):
+        seen_urls.append(req.full_url)
+        headers = Message()
+        headers["Location"] = "https://www.amazon.eg/dp/B08WJJG76M?tag=other-21&th=1"
+        raise urllib.error.HTTPError(
+            req.full_url, 302, "Found", headers, None
+        )
+
+    monkeypatch.setattr(links, "_RESOLVE_CACHE", {})
+    monkeypatch.setattr(links._NO_REDIRECT_OPENER, "open", fake_open)
+
+    assert links.resolve_amazon_url("https://a.y-ay.com/rrMnP7") == (
+        "https://www.amazon.eg/dp/B08WJJG76M?tag=other-21&th=1"
+    )
+    # Stopped at the Location header: Amazon was NEVER requested.
+    assert seen_urls == ["https://a.y-ay.com/rrMnP7"]
+
+
+def test_resolve_foreign_amazon_links_handles_more_than_five_links() -> None:
+    urls = [f"https://a.y-ay.com/item{i}" for i in range(8)]
+    result = resolve_foreign_amazon_links(
+        urls,
+        resolver=lambda u: f"https://www.amazon.eg/dp/B00000000{u[-1]}",
+    )
+    assert len(result) == 8

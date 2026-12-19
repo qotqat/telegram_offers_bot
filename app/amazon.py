@@ -463,6 +463,7 @@ def lookup_by_asins(
             log.warning("amazon batch asin lookup %s failed: %s", batch, exc)
             continue
         for item in items:
+            raw_asin = str(item.get("asin") or "").strip().upper()
             try:
                 offer = item_to_offer(
                     item,
@@ -471,10 +472,26 @@ def lookup_by_asins(
                     min_discount_pct=0,
                 )
             except SkipItem:
-                continue
-            item_asin = str(item.get("asin") or "").strip().upper() or (
-                extract_asin(offer.link) or ""
-            ).upper()
+                title = str(
+                    (item.get("itemInfo") or {}).get("title", {}).get("displayValue") or ""
+                ).strip()
+                raw_link = str(item.get("detailPageURL") or "").strip()
+                asin = raw_asin or (extract_asin(raw_link) or "").upper()
+                if not title or not asin:
+                    continue
+                partner_tag = config.amazon_associate_tag or ""
+                clean_link = f"https://{config.amazon_marketplace}/dp/{asin}"
+                if partner_tag:
+                    clean_link = f"{clean_link}?{urlencode({'tag': partner_tag})}"
+                offer = Offer(
+                    title=title,
+                    link=clean_link,
+                    image_url=_best_image(item),
+                    source_type=SOURCE_AMAZON,
+                    source_channel=AMAZON_SOURCE_CHANNEL,
+                    content_hash=make_content_hash(title, clean_link, None),
+                )
+            item_asin = raw_asin or (extract_asin(offer.link) or "").upper()
             if item_asin and item_asin not in results:
                 results[item_asin] = offer
     return results
