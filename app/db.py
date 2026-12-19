@@ -195,6 +195,36 @@ def offer_exists_by_source(
     return row is not None
 
 
+def offer_created_at_by_hash(
+    conn: sqlite3.Connection, content_hash: str
+) -> Optional[str]:
+    """Return created_at timestamp for an existing content_hash, or None."""
+    row = conn.execute(
+        "SELECT created_at FROM offers WHERE content_hash = ? LIMIT 1",
+        (content_hash,),
+    ).fetchone()
+    return row["created_at"] if row else None
+
+
+def recent_offers_since(
+    conn: sqlite3.Connection,
+    since_iso: str,
+    *,
+    limit: int = 500,
+    include_rejected: bool = False,
+) -> list[StoredOffer]:
+    """Most recent offers created on or after ``since_iso``."""
+    sql = "SELECT * FROM offers WHERE created_at >= ?"
+    params: list[object] = [since_iso]
+    if not include_rejected:
+        sql += " AND status != ?"
+        params.append(STATUS_REJECTED)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
+    return [_row_to_offer(row) for row in rows]
+
+
 def recent_offers(
     conn: sqlite3.Connection,
     limit: int = 500,
@@ -473,7 +503,9 @@ __all__ = [
     "insert_offer",
     "get_offer",
     "offer_exists_by_source",
+    "offer_created_at_by_hash",
     "recent_offers",
+    "recent_offers_since",
     "mark_offer_posted",
     "mark_offer_rejected",
     "count_offers_since",

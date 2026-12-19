@@ -621,3 +621,199 @@ def test_amazon_link_uses_arabic_asin_lookup_title_when_available(
     assert stored.title == "فيليبس افينت جهاز تعقيم بالبخار للميكروويف"
     assert stored.image_url == "https://m.media-amazon.com/images/I/example.jpg"
     assert stored.link == "https://www.amazon.eg/dp/B003P9WSVC?tag=ours-21"
+
+
+def test_multi_product_post_ignores_non_amazon_and_keeps_one_image(
+    conn, amazon_config, monkeypatch
+) -> None:
+    offer1 = Offer(
+        title="المنتج الأول",
+        link="https://www.amazon.eg/dp/B000000001?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="api-1",
+        price=100.0,
+        discount_pct=30.0,
+        currency="EGP",
+    )
+    offer2 = Offer(
+        title="المنتج الثاني",
+        link="https://www.amazon.eg/dp/B000000002?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="api-2",
+        price=200.0,
+        discount_pct=25.0,
+        currency="EGP",
+    )
+    monkeypatch.setattr(
+        listener,
+        "lookup_by_asins",
+        lambda asins, cfg: {"B000000001": offer1, "B000000002": offer2},
+    )
+    message = fake_message(
+        msg_id=501,
+        text=(
+            "عروض اليوم\n"
+            "https://www.amazon.eg/dp/B000000001?th=1&psc=1&tag=other-21\n"
+            "https://www.noon.com/egypt-en/some-product/N123/\n"
+            "https://www.amazon.eg/dp/B000000002?language=ar_AE&tag=other-21\n"
+            "https://t.me/Awfarlakeg"
+        ),
+        photo=True,
+        file_size=1024,
+    )
+    client = FakeClient()
+
+    offer_id = asyncio.run(
+        process_message(
+            client,
+            message,
+            "@Awfarlakeg",
+            conn=conn,
+            config=amazon_config,
+            resolver=lambda url: None,
+        )
+    )
+
+    assert offer_id is not None
+    assert client.downloads == 1
+    stored = db.get_offer(conn, offer_id)
+    assert stored is not None
+    assert stored.image_path is not None
+    assert stored.post_text == (
+        "المنتج الأول\nلينك الشراء: https://www.amazon.eg/dp/B000000001?tag=ours-21\n\n"
+        "المنتج الثاني\nلينك الشراء: https://www.amazon.eg/dp/B000000002?tag=ours-21"
+    )
+    assert "noon.com" not in stored.post_text
+    assert "t.me" not in stored.post_text
+
+
+def test_repeat_product_across_channels_ignored_within_24h_and_partial_multi_filtered(
+    conn, amazon_config, monkeypatch
+) -> None:
+    offer1 = Offer(
+        title="المنتج الأول",
+        link="https://www.amazon.eg/dp/B000000001?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="api-r1",
+        price=100.0,
+        discount_pct=30.0,
+        currency="EGP",
+    )
+    offer2 = Offer(
+        title="المنتج الثاني",
+        link="https://www.amazon.eg/dp/B000000002?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="api-r2",
+        price=200.0,
+        discount_pct=25.0,
+        currency="EGP",
+    )
+    monkeypatch.setattr(listener, "lookup_by_asin", lambda asin, cfg: offer1 if asin == "B000000001" else offer2)
+    monkeypatch.setattr(listener, "lookup_by_asins", lambda asins, cfg: {"B000000001": offer1, "B000000002": offer2})
+
+    first_msg = fake_message(
+        msg_id=601,
+        text="عرض\nhttps://www.amazon.eg/dp/B000000001?tag=their-21",
+    )
+    first_id = asyncio.run(
+        process_message(FakeClient(), first_msg, "@deals_me", conn=conn, config=amazon_config)
+    )
+    assert first_id is not None
+
+    # Same product from another channel within 24h is ignored.
+    dup_msg = fake_message(
+        msg_id=602,
+        text="نفس العرض\nhttps://www.amazon.eg/dp/B000000001?language=ar_AE&psc=1",
+    )
+    assert asyncio.run(
+        process_message(FakeClient(), dup_msg, "@Awfarlakeg", conn=conn, config=amazon_config)
+    ) is None
+
+    # Multi-product post with 1 already-posted ASIN and 1 new ASIN posts only the new one.
+    partial_msg = fake_message(
+        msg_id=603,
+        text=(
+            "https://www.amazon.eg/dp/B000000001?tag=their-21\n"
+            "https://www.amazon.eg/dp/B000000002?tag=their-21"
+        ),
+    )
+    partial_id = asyncio.run(
+        process_message(FakeClient(), partial_msg, "@Awfarlakeg", conn=conn, config=amazon_config)
+    )
+    assert partial_id is not None
+    stored = db.get_offer(conn, partial_id)
+    assert stored.link == "https://www.amazon.eg/dp/B000000002?tag=ours-21"
+    assert stored.post_text is None
+
+
+def test_repeat_product_allowed_again_after_24h(conn, amazon_config, monkeypatch) -> None:
+    from app.utils import hours_ago_iso
+
+    offer1 = Offer(
+        title="المنتج الأول",
+        link="https://www.amazon.eg/dp/B000000001?tag=ours-21",
+        source_type=SOURCE_AMAZON,
+        content_hash="api-24h",
+        price=100.0,
+        discount_pct=30.0,
+        currency="EGP",
+    )
+    monkeypatch.setattr(listener, "lookup_by_asin", lambda asin, cfg: offer1)
+
+    first_id = asyncio.run(
+        process_message(
+            FakeClient(),
+            fake_message(msg_id=701, text="https://www.amazon.eg/dp/B000000001"),
+            "@deals_me",
+            conn=conn,
+            config=amazon_config,
+        )
+    )
+    assert first_id is not None
+
+    conn.execute(
+        "UPDATE offers SET created_at = ? WHERE id = ?",
+        (hours_ago_iso(25), first_id),
+    )
+    conn.commit()
+
+    second_id = asyncio.run(
+        process_message(
+            FakeClient(),
+            fake_message(msg_id=702, text="https://www.amazon.eg/dp/B000000001"),
+            "@Awfarlakeg",
+            conn=conn,
+            config=amazon_config,
+        )
+    )
+    assert second_id is not None
+    assert second_id != first_id
+
+
+def test_non_amazon_only_post_is_ignored_without_fallback_search(
+    conn, amazon_config, monkeypatch
+) -> None:
+    called = False
+
+    def fail_if_called(*a, **k):
+        nonlocal called
+        called = True
+        return None
+
+    monkeypatch.setattr(listener, "fallback_by_title", fail_if_called)
+    message = fake_message(
+        msg_id=801,
+        text="Great deal on Noon\nhttps://www.noon.com/egypt-en/item/123/\nhttps://unknown.example/abc",
+    )
+    offer_id = asyncio.run(
+        process_message(
+            FakeClient(),
+            message,
+            "@Awfarlakeg",
+            conn=conn,
+            config=amazon_config,
+            resolver=lambda url: None,
+        )
+    )
+    assert offer_id is None
+    assert called is False

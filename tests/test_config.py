@@ -373,3 +373,11 @@ def test_amazon_language_and_image_crop_settings() -> None:
 def test_invalid_language_or_crop_settings_raise(overrides, pattern) -> None:
     with pytest.raises(ConfigError, match=pattern):
         Config.load(env=base_env(**overrides))
+
+
+def test_duplicate_cooldown_hours_defaults_and_validation() -> None:
+    assert Config.load(env=base_env()).duplicate_cooldown_hours == 24.0
+    assert Config.load(env=base_env(DUPLICATE_COOLDOWN_HOURS="12")).duplicate_cooldown_hours == 12.0
+    assert Config.load(env=base_env(DUPLICATE_COOLDOWN_HOURS="0")).duplicate_cooldown_hours == 0.0
+    with pytest.raises(ConfigError, match="DUPLICATE_COOLDOWN_HOURS"):
+        Config.load(env=base_env(DUPLICATE_COOLDOWN_HOURS="-1"))

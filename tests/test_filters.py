@@ -404,3 +404,83 @@ def test_save_offer_leaves_accepted_offer_pending(conn) -> None:
 
     assert offer_id is not None
     assert db.get_offer(conn, offer_id).status == STATUS_PENDING
+
+
+def test_amazon_asin_dedupe_ignores_price_and_channel_within_24h(conn) -> None:
+    config = make_config(duplicate_cooldown_hours=24.0)
+    store(
+        conn,
+        title="Philips Avent Sterilizer",
+        link="https://www.amazon.eg/dp/B003P9WSVC?tag=ours-21&th=1",
+        price=1089.0,
+        currency="EGP",
+        source_channel="@deals_me",
+        content_hash="asin-old-1",
+    )
+    repost = make_offer(
+        title="جهاز تعقيم بالبخار مختلف تماما",
+        link="https://www.amazon.eg/dp/B003P9WSVC?language=ar_AE&psc=1&tag=other-21",
+        price=1500.0,
+        currency="USD",
+        source_channel="@Awfarlakeg",
+        source_msg_id=9,
+        content_hash="asin-new-1",
+    )
+    decision = evaluate_offer(conn, repost, config)
+    assert decision.accepted is False
+    assert decision.reason == REASON_NEAR_DUPLICATE
+    assert "link duplicate" in decision.detail
+
+
+def test_amazon_asin_allowed_again_after_24h_cooldown(conn) -> None:
+    from app.utils import hours_ago_iso
+
+    config = make_config(duplicate_cooldown_hours=24.0)
+    offer_id = store(
+        conn,
+        title="Philips Avent Sterilizer",
+        link="https://www.amazon.eg/dp/B003P9WSVC?tag=ours-21",
+        price=1089.0,
+        currency="EGP",
+        source_channel="@deals_me",
+        content_hash="asin-stale-1",
+    )
+    conn.execute(
+        "UPDATE offers SET created_at = ? WHERE id = ?",
+        (hours_ago_iso(25), offer_id),
+    )
+    conn.commit()
+
+    repost = make_offer(
+        title="Philips Avent Sterilizer",
+        link="https://www.amazon.eg/dp/B003P9WSVC?tag=ours-21",
+        price=1089.0,
+        currency="EGP",
+        source_channel="@Awfarlakeg",
+        source_msg_id=10,
+        content_hash="asin-stale-2",
+    )
+    assert evaluate_offer(conn, repost, config).accepted is True
+
+
+def test_multilink_post_text_asin_is_tracked_for_dedupe(conn) -> None:
+    config = make_config(duplicate_cooldown_hours=24.0)
+    store(
+        conn,
+        title="المنتج الأول",
+        link="https://www.amazon.eg/dp/B000000001?tag=ours-21",
+        post_text=(
+            "المنتج الأول\nلينك الشراء: https://www.amazon.eg/dp/B000000001?tag=ours-21\n\n"
+            "المنتج الثاني\nلينك الشراء: https://www.amazon.eg/dp/B000000002?tag=ours-21"
+        ),
+        content_hash="multi-hash-1",
+    )
+    assert filters.recent_asins(conn, hours=24.0) == {"B000000001", "B000000002"}
+
+    second = make_offer(
+        title="عنوان مختلف",
+        link="https://www.amazon.eg/dp/B000000002?tag=ours-21",
+        source_channel="@Awfarlakeg",
+        content_hash="single-from-multi",
+    )
+    assert evaluate_offer(conn, second, config).accepted is False

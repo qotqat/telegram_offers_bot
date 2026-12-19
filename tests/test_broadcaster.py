@@ -12,7 +12,6 @@ from telegram.error import TelegramError
 from app import broadcaster, db
 from app.config import CHANNEL_MODE_ROUTE, Config
 from app.models import SOURCE_TELEGRAM, Offer
-from app.utils import utf16_length
 
 
 class FakeBot:
@@ -136,7 +135,7 @@ def test_broadcast_once_sends_and_marks_posted(conn, config) -> None:
     assert len(bot.messages) == 1
     chat_id, text, entities = bot.messages[0]
     assert chat_id == "@deals_test"
-    assert text == f"{offer.title}\n{offer.link}"
+    assert text == f"{offer.title}\nلينك الشراء: {offer.link}"
     assert entities == []
     stored = db.get_offer(conn, offer_id)
     assert stored.status == "posted"
@@ -162,7 +161,7 @@ def test_plain_mode_publishes_visible_untagged_url(conn, config) -> None:
     result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
 
     assert result.sent == 1
-    assert bot.messages[0][1] == f"{offer.title}\n{offer.link}"
+    assert bot.messages[0][1] == f"{offer.title}\nلينك الشراء: {offer.link}"
     assert bot.messages[0][2] == []
 
 
@@ -179,7 +178,7 @@ def test_broadcast_once_uses_photo_caption(conn, config, tmp_path) -> None:
     chat_id, caption, entities = bot.photos[0]
     assert chat_id == "@deals_test"
     assert caption == broadcaster.text_for_offer(offer)
-    assert caption == f"{offer.title}\n{offer.link}"
+    assert caption == f"{offer.title}\nلينك الشراء: {offer.link}"
     assert entities == []
     assert bot.messages == []
     assert db.get_offer(conn, offer_id).status == "posted"
@@ -199,7 +198,7 @@ def test_broadcast_once_sends_long_text_separately(conn, config, tmp_path) -> No
     assert bot.photos[0][1] is None
     assert len(bot.messages) == 1
     message_text = bot.messages[0][1]
-    assert message_text == f"{long_title}\n{offer.link}"
+    assert message_text == f"{long_title}\nلينك الشراء: {offer.link}"
     assert bot.messages[0][2] == []
 
 
@@ -307,7 +306,7 @@ def test_generated_direct_links_are_published(conn, config, overrides):
     assert result.sent == 1
     assert bot.messages
     stored = db.get_offer(conn, offer_id)
-    assert bot.messages[0][1] == f"{stored.title}\n{stored.link}"
+    assert bot.messages[0][1] == f"{stored.title}\nلينك الشراء: {stored.link}"
     assert bot.messages[0][2] == []
     assert stored.status == "posted"
 
@@ -423,3 +422,32 @@ def test_caption_limit_counts_emoji_as_two_units(conn, config):
     assert result.sent == 1
     assert bot.photos[0][:2] == ("@deals_test", None)
     assert len(bot.messages) == 1
+
+
+def test_broadcast_once_sends_multilink_post_with_one_photo(conn, config, tmp_path) -> None:
+    image = tmp_path / "multi.jpg"
+    image.write_bytes(b"jpeg")
+    post_text = (
+        "المنتج الأول\n"
+        "لينك الشراء: https://www.amazon.eg/dp/B000000001?tag=ours-21\n\n"
+        "المنتج الثاني\n"
+        "لينك الشراء: https://www.amazon.eg/dp/B000000002?tag=ours-21"
+    )
+    offer = make_offer(
+        title="المنتج الأول",
+        link="https://www.amazon.eg/dp/B000000001?tag=ours-21",
+        post_text=post_text,
+        image_path=str(image),
+        content_hash="multi-send-1",
+    )
+    offer_id = db.insert_offer(conn, offer)
+    bot = FakeBot()
+
+    result = asyncio.run(broadcaster.broadcast_once(conn, config, bot))
+
+    assert result.sent == 1
+    assert result.failed == 0
+    assert len(bot.photos) == 1
+    assert bot.photos[0][1] == post_text
+    assert bot.messages == []
+    assert db.get_offer(conn, offer_id).status == "posted"

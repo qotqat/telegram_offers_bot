@@ -345,7 +345,7 @@ def test_fallback_by_title_returns_discounted_offer_with_image(tmp_path) -> None
     assert offer.title == "Sony WH-1000XM5 Headphones"
     assert offer.discount_pct == 25.0
     assert offer.image_url == "https://img.example/large.jpg"
-    assert offer.link == "https://www.amazon.com/dp/B000TEST01?linkCode=ogi&tag=tag-20"
+    assert offer.link == "https://www.amazon.com/dp/B000TEST01?tag=tag-20"
 
 
 def test_fallback_by_title_skips_items_without_discount_or_image(tmp_path) -> None:
@@ -542,10 +542,67 @@ def test_lookup_by_asin_returns_localized_offer_and_handles_missing_creds(tmp_pa
     offer = amazon.lookup_by_asin("b003p9wsvc", config, client=client)
     assert offer is not None
     assert offer.title == "فيليبس افينت جهاز تعقيم بالبخار للميكروويف"
-    assert offer.link == "https://www.amazon.com/dp/B000TEST01?linkCode=ogi&tag=tag-20"
+    assert offer.link == "https://www.amazon.eg/dp/B003P9WSVC?tag=tag-20"
     assert transport.calls[1]["payload"]["itemIds"] == ["B003P9WSVC"]
     assert transport.calls[1]["payload"]["languagesOfPreference"] == ["ar_AE"]
 
     # Missing credentials return None cleanly without calling the network.
     no_creds = make_config(tmp_path, amazon_credential_id=None, amazon_credential_secret=None)
     assert amazon.lookup_by_asin("B003P9WSVC", no_creds) is None
+
+
+def test_item_to_offer_strips_extra_query_params_and_keeps_tag() -> None:
+    item = make_item(
+        asin="B0GQ9Y3HJ9",
+        detailPageURL=(
+            "https://www.amazon.eg/dp/B0GQ9Y3HJ9?linkCode=osi&th=1&psc=1"
+            "&language=ar_AE&tag=other-21"
+        ),
+    )
+    offer = item_to_offer(
+        item,
+        partner_tag="ours-21",
+        marketplace="www.amazon.eg",
+    )
+    assert offer.link == "https://www.amazon.eg/dp/B0GQ9Y3HJ9?tag=ours-21"
+
+
+def test_lookup_by_asins_batches_multiple_items_in_one_request(tmp_path) -> None:
+    item1 = make_item(
+        asin="B000000001",
+        itemInfo={"title": {"displayValue": "المنتج الأول"}},
+    )
+    item2 = make_item(
+        asin="B000000002",
+        itemInfo={"title": {"displayValue": "المنتج الثاني"}},
+    )
+    get_items_ok = (200, json.dumps({"itemResults": {"items": [item1, item2]}}).encode())
+    transport = FakeTransport([token_ok(), get_items_ok])
+    client = CreatorsClient(
+        "cred-id",
+        "cred-secret",
+        "ours-21",
+        marketplace="www.amazon.eg",
+        languages_of_preference=("ar_AE",),
+        transport=transport,
+    )
+    config = make_config(
+        tmp_path,
+        amazon_marketplace="www.amazon.eg",
+        amazon_language="ar_AE",
+        amazon_associate_tag="ours-21",
+    )
+
+    found = amazon.lookup_by_asins(
+        ["b000000001", "B000000002", "B000000001"],
+        config,
+        client=client,
+    )
+    assert set(found.keys()) == {"B000000001", "B000000002"}
+    assert found["B000000001"].title == "المنتج الأول"
+    assert found["B000000001"].link == "https://www.amazon.eg/dp/B000000001?tag=ours-21"
+    assert found["B000000002"].title == "المنتج الثاني"
+    assert found["B000000002"].link == "https://www.amazon.eg/dp/B000000002?tag=ours-21"
+    assert len(transport.calls) == 2
+    assert transport.calls[1]["payload"]["itemIds"] == ["B000000001", "B000000002"]
+    assert transport.calls[1]["payload"]["languagesOfPreference"] == ["ar_AE"]

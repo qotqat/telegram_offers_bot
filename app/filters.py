@@ -24,6 +24,7 @@ from rapidfuzz import fuzz
 from . import db
 from .config import Config
 from .ingest import canonicalize_url, normalize_digits
+from .links import extract_asin, is_amazon_link, post_urls
 from .models import STATUS_REJECTED, Offer, StoredOffer
 from .utils import hours_ago_iso, normalize_text
 
@@ -109,6 +110,42 @@ def _same_currency(left: str, right: str) -> bool:
 
 
 # ------------------------------------------------------------------- matching
+def extract_offer_asins(
+    link: Optional[str], post_text: Optional[str] = None
+) -> set[str]:
+    """Return all uppercase Amazon ASINs found in an offer's link and post_text."""
+    asins: set[str] = set()
+    if link and is_amazon_link(link):
+        asin = extract_asin(link)
+        if asin:
+            asins.add(asin.upper())
+    if post_text:
+        for url in post_urls(post_text):
+            if is_amazon_link(url):
+                asin = extract_asin(url)
+                if asin:
+                    asins.add(asin.upper())
+    return asins
+
+
+def recent_asins(
+    conn: sqlite3.Connection,
+    *,
+    hours: float = 24.0,
+    window: int = FUZZY_WINDOW,
+) -> set[str]:
+    """Return all Amazon ASINs from non-rejected offers created within ``hours``."""
+    if hours <= 0:
+        return set()
+    rows = db.recent_offers_since(
+        conn, hours_ago_iso(hours), limit=window, include_rejected=False
+    )
+    seen: set[str] = set()
+    for row in rows:
+        seen.update(extract_offer_asins(row.link, row.post_text))
+    return seen
+
+
 def find_duplicate(
     offer: Offer,
     recent: Sequence[StoredOffer],
@@ -117,10 +154,11 @@ def find_duplicate(
 ) -> Optional[DuplicateMatch]:
     """Return the best duplicate in ``recent`` or None.
 
-    Canonical links win outright. Titles are compared only when the currency
-    and the +/-10% price bucket match, which keeps different products with
-    similar names (and genuine price drops) out of the duplicate net.
+    Amazon ASIN overlap matches across all channels regardless of price or
+    query parameters. Non-Amazon links compare canonical URLs and fuzzy
+    titles inside the same currency and +/-10% price bucket.
     """
+    offer_asins = extract_offer_asins(offer.link, offer.post_text)
     canonical = canonicalize_url(offer.link)
     title = normalize_title(offer.title)
     best: Optional[DuplicateMatch] = None
@@ -128,6 +166,15 @@ def find_duplicate(
     for candidate in recent:
         if candidate.status == STATUS_REJECTED:
             continue
+        if offer_asins:
+            candidate_asins = extract_offer_asins(candidate.link, candidate.post_text)
+            if offer_asins & candidate_asins:
+                return DuplicateMatch(
+                    offer_id=candidate.id,
+                    title=candidate.title,
+                    kind="link",
+                    score=100.0,
+                )
         if not _same_currency(offer.currency, candidate.currency):
             continue
         if not same_price_bucket(offer.price, candidate.price):
@@ -198,9 +245,15 @@ def evaluate_offer(
         )
 
     if recent is None:
-        recent = db.recent_offers(
-            conn, limit=window, include_rejected=False
-        )
+        if config.duplicate_cooldown_hours > 0:
+            recent = db.recent_offers_since(
+                conn,
+                hours_ago_iso(config.duplicate_cooldown_hours),
+                limit=window,
+                include_rejected=False,
+            )
+        else:
+            recent = []
     duplicate = find_duplicate(
         offer, recent, threshold=config.fuzzy_threshold
     )
@@ -266,8 +319,10 @@ __all__ = [
     "DuplicateMatch",
     "FilterDecision",
     "evaluate_offer",
+    "extract_offer_asins",
     "find_duplicate",
     "normalize_title",
+    "recent_asins",
     "same_price_bucket",
     "save_offer",
 ]

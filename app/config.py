@@ -196,6 +196,7 @@ class Config:
     max_posts_per_hour: int = 10
     max_per_source_per_hour: int = 3
     fuzzy_threshold: float = 88.0
+    duplicate_cooldown_hours: float = 24.0
 
     # Copied-post behavior (Amazon-only, link/tag/brand rewriting)
     require_amazon_link: bool = True
@@ -396,6 +397,13 @@ class Config:
             minimum=0,
             maximum=100,
         )
+        duplicate_cooldown_hours = _parse_float(
+            get("DUPLICATE_COOLDOWN_HOURS"),
+            name="DUPLICATE_COOLDOWN_HOURS",
+            default=24.0,
+            errors=errors,
+            minimum=0.0,
+        )
 
         require_amazon_link = _parse_bool(
             get("REQUIRE_AMAZON_LINK"),
@@ -539,6 +547,7 @@ class Config:
             max_posts_per_hour=max_per_hour or 10,
             max_per_source_per_hour=max_per_source or 3,
             fuzzy_threshold=fuzzy_threshold,
+            duplicate_cooldown_hours=duplicate_cooldown_hours,
             require_amazon_link=require_amazon_link,
             amazon_link_mode=amazon_link_mode,
             brand_name=brand_name,

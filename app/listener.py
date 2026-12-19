@@ -23,18 +23,22 @@ from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
 from telethon.utils import get_inner_text, get_peer_id
 
 from . import db, filters
-from .amazon import fallback_by_title, lookup_by_asin
+from .amazon import fallback_by_title, lookup_by_asin, lookup_by_asins
 from .config import Config
-from .ingest import BuildFailure, build_offer, make_content_hash, pick_deal_url
+from .ingest import (
+    BuildFailure, build_offer, extract_title, make_content_hash,
+    parse_pricing, pick_deal_url,
+)
 from .links import (
     affiliate_link, clean_url, extract_asin,
     is_amazon_link, post_urls,
     resolve_foreign_amazon_links,
 )
 from .media import CropSpec, ImageProcessError, process_image
-from .models import Offer
+from .models import SOURCE_TELEGRAM, Offer
 from .products import ProductLookupError, fetch_product_title
 from .runtime import notify_error
+from .utils import hours_ago_iso, now_iso, sha256_text
 
 log = logging.getLogger(__name__)
 
@@ -371,15 +375,168 @@ async def _process_message(
             amazon_urls = list(foreign_links.values())
 
     if config.require_amazon_link:
-        offer = await select_offer_for_post(
-            text, urls, config, resolver=resolver, title_fetcher=title_fetcher,
+        partner_tag = (
+            config.amazon_associate_tag if config.amazon_link_mode == "affiliate" else ""
         )
-        if offer is None:
-            log.info("skip %s/%s: no qualifying Amazon offer", channel_label, msg_id)
+        resolved_items: list[tuple[str, str]] = []
+        seen_asins_in_post: set[str] = set()
+        for url in urls:
+            if is_amazon_link(url):
+                target = url
+            else:
+                target = (
+                    foreign_links.get(url)
+                    or foreign_links.get(clean_url(url) or "")
+                )
+            if not target:
+                continue
+            rewritten = await asyncio.to_thread(
+                affiliate_link,
+                target,
+                marketplace=config.amazon_marketplace,
+                partner_tag=partner_tag or "",
+                resolver=resolver,
+            )
+            asin = extract_asin(rewritten) if rewritten else None
+            if not asin:
+                continue
+            asin = asin.upper()
+            if asin in seen_asins_in_post:
+                continue
+            seen_asins_in_post.add(asin)
+            resolved_items.append((asin, rewritten))
+
+        if not resolved_items:
+            log.info("skip %s/%s: no Amazon product links", channel_label, msg_id)
             return None
-        offer.source_channel = channel_label
-        offer.source_msg_id = int(msg_id) if msg_id is not None else None
-        offer.content_hash = make_content_hash(offer.title, offer.link, offer.price)
+
+        seen_recently = filters.recent_asins(
+            conn, hours=config.duplicate_cooldown_hours
+        )
+        fresh_items = [
+            (asin, link)
+            for asin, link in resolved_items
+            if asin not in seen_recently
+        ]
+        if not fresh_items:
+            log.info(
+                "skip %s/%s: all Amazon product links already posted within %.0fh",
+                channel_label,
+                msg_id,
+                config.duplicate_cooldown_hours,
+            )
+            return None
+
+        if len(fresh_items) == 1:
+            single_api = await asyncio.to_thread(
+                lookup_by_asin, fresh_items[0][0], config
+            )
+            api_offers = {fresh_items[0][0]: single_api} if single_api is not None else {}
+        else:
+            api_offers = await asyncio.to_thread(
+                lookup_by_asins, [asin for asin, _ in fresh_items], config
+            )
+
+        entries: list[tuple[str, str, Optional[Offer]]] = []
+        for asin, rewritten in fresh_items:
+            api_offer = api_offers.get(asin)
+            item_title: Optional[str] = (
+                api_offer.title if api_offer is not None else None
+            )
+            if not item_title:
+                product_url = f"https://{config.amazon_marketplace}/dp/{asin}"
+                try:
+                    if title_fetcher is not None:
+                        raw_title = await asyncio.to_thread(title_fetcher, product_url)
+                    elif config.amazon_language:
+                        raw_title = await asyncio.to_thread(
+                            fetch_product_title,
+                            product_url,
+                            language=config.amazon_language,
+                        )
+                    else:
+                        raw_title = await asyncio.to_thread(
+                            fetch_product_title, product_url
+                        )
+                    if isinstance(raw_title, str) and raw_title.strip():
+                        item_title = " ".join(raw_title.split())
+                except ProductLookupError as exc:
+                    log.warning(
+                        "skip html title lookup %s/%s (%s): %s",
+                        channel_label, msg_id, asin, exc,
+                    )
+            if not item_title and len(fresh_items) == 1:
+                try:
+                    item_title = extract_title(text, urls)
+                except BuildFailure:
+                    item_title = None
+            if item_title:
+                entries.append((item_title, rewritten, api_offer))
+
+        if not entries:
+            log.info(
+                "skip %s/%s: could not resolve title for Amazon product links",
+                channel_label, msg_id,
+            )
+            return None
+
+        pricing = parse_pricing(text)
+        first_title, first_link, first_api = entries[0]
+        api_list = [api for _, _, api in entries if api is not None]
+        price = (
+            first_api.price
+            if (first_api is not None and first_api.price is not None)
+            else pricing.price
+        )
+        old_price = (
+            first_api.old_price
+            if (first_api is not None and first_api.old_price is not None)
+            else pricing.old_price
+        )
+        currency = (
+            first_api.currency
+            if (first_api is not None and first_api.price is not None)
+            else pricing.currency
+        )
+        api_discounts = [a.discount_pct for a in api_list if a.discount_pct is not None]
+        discount_pct = max(api_discounts) if api_discounts else pricing.discount_pct
+        image_url = next((a.image_url for a in api_list if a.image_url), None)
+
+        if len(entries) == 1:
+            post_text = None
+            hash_link = first_link
+        else:
+            post_text = "\n\n".join(
+                f"{title}\nلينك الشراء: {link}" for title, link, _ in entries
+            )
+            hash_link = "|".join(extract_asin(link) or link for _, link, _ in entries)
+
+        content_hash = make_content_hash(first_title, hash_link, price)
+        prev_created = db.offer_created_at_by_hash(conn, content_hash)
+        if prev_created is not None:
+            if (
+                config.duplicate_cooldown_hours <= 0
+                or prev_created < hours_ago_iso(config.duplicate_cooldown_hours)
+            ):
+                salted = sha256_text(content_hash, now_iso()[:10])
+                if db.offer_created_at_by_hash(conn, salted) is not None:
+                    salted = sha256_text(content_hash, now_iso())
+                content_hash = salted
+
+        offer = Offer(
+            title=first_title,
+            link=first_link,
+            price=price,
+            old_price=old_price,
+            discount_pct=discount_pct,
+            currency=currency,
+            image_url=image_url,
+            source_type=SOURCE_TELEGRAM,
+            source_channel=channel_label,
+            source_msg_id=int(msg_id) if msg_id is not None else None,
+            post_text=post_text,
+            content_hash=content_hash,
+        )
     else:
         candidate_urls = amazon_urls if amazon_urls else urls
         product_title = None

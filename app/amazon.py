@@ -22,11 +22,12 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Mapping, Optional
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from . import db, filters
 from .config import AMAZON_CREDENTIAL_VERSIONS, Config, ConfigError
 from .ingest import BuildFailure, extract_title, make_content_hash
+from .links import extract_asin
 from .models import SOURCE_AMAZON, Offer
 from .runtime import notify_error
 from .utils import now_iso
@@ -341,23 +342,16 @@ def _best_image(item: dict) -> Optional[str]:
 
 
 def _with_partner_tag(url: str, partner_tag: str) -> str:
-    """Force our affiliate tag onto the product link."""
-    if not partner_tag:
-        return url
+    """Keep only our affiliate tag query parameter and strip extra parameters."""
     parts = urlsplit(url)
-    query = [
-        (key, value)
-        for key, value in parse_qsl(parts.query, keep_blank_values=True)
-        if key.lower() != "tag"
-    ]
-    query.append(("tag", partner_tag))
+    query = urlencode({"tag": partner_tag}) if partner_tag else ""
     return urlunsplit(
         (
             parts.scheme or "https",
             parts.netloc,
             parts.path,
-            urlencode(query),
-            parts.fragment,
+            query,
+            "",
         )
     )
 
@@ -400,13 +394,18 @@ def item_to_offer(
                 f"{min_discount_pct:g}%"
             )
 
-    asin = str(item.get("asin") or "").strip()
-    link = str(item.get("detailPageURL") or "").strip()
-    if not link:
-        if not asin:
-            raise SkipItem("missing product link")
+    raw_link = str(item.get("detailPageURL") or "").strip()
+    asin = str(item.get("asin") or "").strip().upper()
+    if not asin and raw_link:
+        asin = (extract_asin(raw_link) or "").upper()
+    if asin:
         link = f"https://{marketplace}/dp/{asin}"
-    link = _with_partner_tag(link, partner_tag)
+        if partner_tag:
+            link = f"{link}?{urlencode({'tag': partner_tag})}"
+    else:
+        if not raw_link:
+            raise SkipItem("missing product link")
+        link = _with_partner_tag(raw_link, partner_tag)
 
     return Offer(
         title=title,
@@ -431,6 +430,56 @@ def _has_creators_credentials(config: Config) -> bool:
     )
 
 
+def lookup_by_asins(
+    asins: Iterable[str],
+    config: Config,
+    *,
+    client: Optional[CreatorsClient] = None,
+) -> dict[str, Offer]:
+    """Fetch localized product details for multiple ASINs in batches of 10."""
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in asins:
+        normalized = (raw or "").strip().upper()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            unique.append(normalized)
+    if not unique:
+        return {}
+    if client is None and not _has_creators_credentials(config):
+        return {}
+    try:
+        c = client or client_from_config(config)
+    except (AmazonError, ConfigError) as exc:
+        log.warning("amazon batch asin lookup: could not create client: %s", exc)
+        return {}
+
+    results: dict[str, Offer] = {}
+    for start in range(0, len(unique), 10):
+        batch = unique[start : start + 10]
+        try:
+            items = c.get_items(batch)
+        except AmazonError as exc:
+            log.warning("amazon batch asin lookup %s failed: %s", batch, exc)
+            continue
+        for item in items:
+            try:
+                offer = item_to_offer(
+                    item,
+                    partner_tag=config.amazon_associate_tag or "",
+                    marketplace=config.amazon_marketplace,
+                    min_discount_pct=0,
+                )
+            except SkipItem:
+                continue
+            item_asin = str(item.get("asin") or "").strip().upper() or (
+                extract_asin(offer.link) or ""
+            ).upper()
+            if item_asin and item_asin not in results:
+                results[item_asin] = offer
+    return results
+
+
 def lookup_by_asin(
     asin: str,
     config: Config,
@@ -441,34 +490,8 @@ def lookup_by_asin(
     normalized = (asin or "").strip().upper()
     if not normalized:
         return None
-    if client is None and not _has_creators_credentials(config):
-        return None
-    try:
-        c = client or client_from_config(config)
-    except (AmazonError, ConfigError) as exc:
-        log.warning("amazon asin lookup %s: could not create client: %s", normalized, exc)
-        return None
-    try:
-        items = c.get_items([normalized])
-    except AmazonError as exc:
-        log.warning("amazon asin lookup %s failed: %s", normalized, exc)
-        return None
-
-    ordered = sorted(
-        items,
-        key=lambda item: str(item.get("asin") or "").strip().upper() != normalized,
-    )
-    for item in ordered:
-        try:
-            return item_to_offer(
-                item,
-                partner_tag=config.amazon_associate_tag or "",
-                marketplace=config.amazon_marketplace,
-                min_discount_pct=0,
-            )
-        except SkipItem:
-            continue
-    return None
+    found = lookup_by_asins([normalized], config, client=client)
+    return found.get(normalized)
 
 
 def fallback_by_title(
@@ -693,6 +716,7 @@ __all__ = [
     "fallback_by_title",
     "item_to_offer",
     "lookup_by_asin",
+    "lookup_by_asins",
     "poll",
     "run_forever",
 ]

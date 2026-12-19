@@ -32,6 +32,7 @@ from .links import (
     has_plain_amazon_links,
     is_amazon_link,
     is_short_amazon_link,
+    post_urls,
     truncate_post_text,
 )
 from .models import StoredOffer
@@ -42,6 +43,7 @@ log = logging.getLogger(__name__)
 
 MAX_MESSAGE_LENGTH = 4096
 MAX_CAPTION_LENGTH = 1024
+BUY_LINK_LABEL = "لينك الشراء:"
 
 
 @dataclass(slots=True)
@@ -80,14 +82,21 @@ def display_link_for_offer(offer: StoredOffer) -> str:
 
 
 def text_for_offer(offer: StoredOffer) -> str:
-    """Return the product title with its Amazon URL as a visible link."""
+    """Return formatted product title(s) with ``لينك الشراء:`` before each URL."""
+    if offer.post_text:
+        amazon_links = [
+            url for url in post_urls(offer.post_text) if is_amazon_link(url)
+        ]
+        if len(amazon_links) > 1:
+            return offer.post_text.strip()
+
     title = (offer.title or "").strip()
     link = (offer.link or "").strip()
     text = title or (offer.post_text or fallback_text(offer)).strip()
     if not text:
-        text = link
+        return f"{BUY_LINK_LABEL} {link}" if link else ""
     if link and link not in text:
-        text = f"{text}\n{link}" if text else link
+        return f"{text}\n{BUY_LINK_LABEL} {link}"
     return text
 
 
@@ -117,10 +126,11 @@ def rule_matches(offer: StoredOffer, rule: str) -> bool:
         return True
 
     body = text_for_offer(offer)
+    lang_body = body.replace(BUY_LINK_LABEL, "")
     if rule == "ar":
-        return contains_arabic(body)
+        return contains_arabic(lang_body)
     if rule == "en":
-        return not contains_arabic(body)
+        return not contains_arabic(lang_body)
 
     haystack = " ".join(
         part
